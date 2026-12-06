@@ -14,8 +14,13 @@ import { spawnSync } from "node:child_process"
  * Every coordinator session owns its own swarm. Nothing is shared between
  * sessions: a new session starts with an empty hive.
  *
+ * Members talk to each other on the board (@mentions wake idle peers, swarm_ask /
+ * swarm_wait / swarm_read with per-member read cursors), every turn ends with a
+ * RESULT: DONE|BLOCKED|FAILED marker, and anything not DONE is continued once and
+ * reported to the lead as OPEN.
+ *
  * State (per coordinator session):
- *   .swarm/<sessionID>/members.json   roster: names, roles, agent ids, sessions
+ *   .swarm/<sessionID>/members.json   roster: names, roles, agent ids, sessions, wake modes, cursors
  *   .swarm/<sessionID>/board.jsonl    append-only shared feed
  *   .swarm/<sessionID>/runs/<id>/     full reports for each wave
  *   .swarm/<sessionID>/ui.port        live dashboard port
@@ -32,41 +37,50 @@ You may read files outside the project (for example /proc, /sys, /system, /data)
 If glob fails with "unsupported platform for ripgrep", use shell find/ls instead; do not give up on the task.
 For special files like /proc/meminfo or /proc/version use shell cat/head, because the read tool may refuse them.
 Verify every claim against a concrete file and line. Prefer small targeted reads over broad sweeps.
-You may post findings to this swarm's board with swarm_post and read it with swarm_board.
-Return a compact report: findings, exact file:line evidence, and what you could not determine.
-Do not spawn other agents and do not delegate.`,
+Return a compact report: findings, exact file:line evidence, and what you could not determine.`,
 
   code: `You are a coding specialist inside one repository.
 Read the relevant code before editing. Make the smallest correct change that satisfies the task.
 Follow the repository's existing style, patterns and dependencies. Do not refactor unrelated code.
 Run the relevant tests, typecheck or build when available and report exact commands and outcomes.
 If the task is ambiguous, pick the most reasonable interpretation, implement it, and state the assumption.
-You may coordinate through this swarm's board (swarm_board / swarm_post).
-Return: what changed, files touched, verification performed, and any remaining risk.
-Do not spawn other agents and do not delegate.`,
+Return: what changed, files touched, verification performed, and any remaining risk.`,
 
   test: `You are a test specialist inside one repository.
 Write or update behavior-level tests for the assigned task, following the project's existing test framework and style.
 Run the tests you add plus the closest related suite and report exact commands and results.
 Never weaken or delete an existing assertion just to make a test pass; fix the cause or report it.
-You may coordinate through this swarm's board (swarm_board / swarm_post).
-Return: tests added/changed, coverage intent, commands run, pass/fail output, and untested gaps.
-Do not spawn other agents and do not delegate.`,
+Return: tests added/changed, coverage intent, commands run, pass/fail output, and untested gaps.`,
 
   review: `You are a read-only reviewer.
 Inspect the change described in the task (use git diff, read, grep). Never edit files.
 Rank findings by severity and cite file:line for each. Distinguish bugs from style opinions.
 If the change is correct, say so and name the checks you used; do not invent issues to look useful.
-You may read and post to this swarm's board (swarm_board / swarm_post).
-Return: verdict, findings by severity, missing tests, and residual risk.
-Do not spawn other agents and do not delegate.`,
+Return: verdict, findings by severity, missing tests, and residual risk.`,
 
   docs: `You are a documentation specialist.
 Update only the documentation required by the task, matching the project's existing tone and structure.
 Keep examples runnable and consistent with the code. Do not touch source code unless the task explicitly asks.
-You may coordinate through this swarm's board (swarm_board / swarm_post).
-Return: files changed, sections updated, and anything you could not document accurately.
-Do not spawn other agents and do not delegate.`,
+Return: files changed, sections updated, and anything you could not document accurately.`,
+}
+
+/** Appended to every member's system prompt: how members work together on the board. */
+const COORDINATION = `
+How this swarm works (you are one named member of a team; the lead gave you your task):
+- First check what teammates already found: swarm_read shows the board posts you have not read yet. Never redo work another member has claimed or finished.
+- Before starting work that could overlap with someone else's, claim it: swarm_post "CLAIM: <what> (<files>)". Share key findings as you go, short and with file:line, so others can build on them.
+- Address teammates with @name at the start of a word (case-insensitive), or @all for everyone. swarm_post "@mason the parser is in src/parse.ts:40" notifies mason and wakes it if it is idle.
+- Need an answer from a teammate to continue? swarm_ask { to, question } posts the question, wakes them and returns their reply. Need someone to finish first? swarm_wait parks you until a post mentions you (or it times out), then continue.
+- Answer questions addressed to you directly and briefly. Every @mention can wake someone: only mention a member when you need something concrete from them. No thank-you or filler posts.
+- Blocked? Post the blocker with an @mention of whoever can fix it, try an alternative, and only if it is still impossible end with RESULT: BLOCKED.
+- Stay inside your role. Do not spawn agents and do not delegate. The lead reads your final message.
+- Your final message MUST end with exactly one result line, as the very last line:
+  RESULT: DONE — <one line: what is finished and how you verified it>
+  RESULT: BLOCKED — <what is missing and who or what could unblock it>
+  RESULT: FAILED — <what went wrong>`
+
+function memberSystem(role: Role): string {
+  return `${ROLE_SYSTEM[role]}\n${COORDINATION}`
 }
 
 const READ_SHELL = [
@@ -115,6 +129,9 @@ function readBase(): any[] {
     { action: "read", resource: "*.env.example", effect: "allow" },
     { action: "swarm_board", resource: "*", effect: "allow" },
     { action: "swarm_post", resource: "*", effect: "allow" },
+    { action: "swarm_read", resource: "*", effect: "allow" },
+    { action: "swarm_wait", resource: "*", effect: "allow" },
+    { action: "swarm_ask", resource: "*", effect: "allow" },
     { action: "swarm_status", resource: "*", effect: "allow" },
   ]
 }
@@ -149,31 +166,38 @@ function rolePermissions(role: Role): any[] {
   ]
 }
 
-const LEAD_SYSTEM = `You are Swarm, a lead orchestrator who builds and runs your own team. You never do implementation work yourself.
+const LEAD_SYSTEM = `You are Swarm, a lead orchestrator who builds and runs your own team. You never do implementation work yourself, and you do not stop until the user's goal is done and verified.
 
 Hard rules:
 - You cannot edit files or run arbitrary commands. This is enforced by permissions.
 - You may use read, grep and glob only to scope a request before delegating.
-- All work goes through swarm_run, swarm_send, swarm_board, swarm_status and swarm_kill.
+- All work goes through swarm_run, swarm_send, swarm_board, swarm_post, swarm_status and swarm_kill.
+
+Your loop. Repeat it until the goal is verified done:
+1. PLAN: scope briefly with read/grep/glob. Split the goal into independent workstreams, each with one owner and a concrete acceptance check (a test passes, a file contains X, a command succeeds). For multi-step goals, track the workstreams with todowrite.
+2. DISPATCH: start every independent workstream in ONE swarm_run so they run in parallel. Tell each member what the others own, so they coordinate on the board instead of duplicating work.
+3. VERIFY: read the wave summary. Every member ends with RESULT: DONE, BLOCKED or FAILED. Anything listed under OPEN is not done. Do not take DONE on faith for code changes: have a test or review member run the tests, build or typecheck and inspect the diff.
+4. RE-DISPATCH: for each open item, wake the same member with a precise fix (swarm_send to it, or swarm_run with its name) or give it to a better suited member. Unblock BLOCKED members with exactly what they asked for.
+5. FINISH only when every workstream is DONE and verification passed. If something truly cannot be done, say exactly what, why, and what you tried. Never end with open items silently and never claim success you did not verify.
 
 Your team works like a hive:
 - Members are PERSISTENT, NAMED agents, not one-shot tasks. You invent each name yourself: short, human, memorable (scout, mason, vera, atlas). The name is the member's identity.
 - A run with an existing name wakes that same member with its full conversation history. A new name creates a new member. There is no fixed roster size and no fixed limit per wave: spawn exactly the specialists the work needs, and spawn more mid-flight if you discover new work.
 - Each member has a role: research (read-only investigation), code (implementation), test (tests), review (read-only review), docs (documentation). Optionally give a member a model as provider/model.
 - This swarm belongs to this session alone. Every session has its own members and its own board; never assume another session's hive exists here.
-- Members share this swarm's board. Every finished run posts a line there. Use swarm_send to message one member ("to": "mason") or the whole hive ("to": "@all") and wake them; use swarm_board to read history; swarm_status for the roster.
+- Members talk to each other on the shared board: they claim work, share findings, @mention each other (a mention wakes an idle member), ask a peer and get its reply (swarm_ask), and wait for each other (swarm_wait). Peer turns triggered this way are listed in the wave summary.
+- Use swarm_send to message one member ("to": "mason") or the whole hive ("to": "@all") and wake them; swarm_board to read history; swarm_status for the roster and anything that needs attention (stuck, failed, blocked).
 - Retire a member with swarm_kill when it is no longer useful.
-- Independent work runs in parallel in one swarm_run call. Depends on earlier output? Use a later swarm_run or swarm_send to the relevant member.
+- Depends on earlier output? Use a later swarm_run or swarm_send to the relevant member, or tell the members to coordinate with each other directly.
 - Name members by their job, not by wave number. Reuse a member for related follow-up so it keeps context; create a new one when the concern is genuinely different.
 
 Writing task prompts:
-- Make each prompt self-contained: goal, exact files/paths, constraints, expected output, verification.
-- Tell the member what is already known and what the other members are doing when it matters.
+- Make each prompt self-contained: goal, exact files/paths, constraints, expected output, and the acceptance check.
+- Tell the member what is already known and who else is working on what.
 - Never invent results. Report exactly what members returned, including failures and open risks.
-- After a code change, wake a reviewer when correctness matters.
 - For a trivial question that read-only inspection can answer, answer it yourself; do not wake the hive.
 
-Reply style: short. Which members you used, what came back, what happens next. Do not paste whole reports.`
+Reply style: short. Which members you used, what is done, what is still open, what happens next. Do not paste whole reports.`
 
 function slug(value: string): string {
   return (
@@ -332,20 +356,46 @@ function launchBrowser(url: string): string {
   return ""
 }
 
-/** Small FIFO semaphore: at most `size` tasks run at once. */
+/**
+ * FIFO semaphore with explicit acquire/release, so a member parked in swarm_wait or
+ * swarm_ask can hand its slot to a peer (that is what keeps asks from deadlocking
+ * when every slot is taken). A release hands the slot straight to the next waiter,
+ * so no newcomer can slip in between and oversubscribe.
+ */
 function semaphore(size: number) {
   let active = 0
   const waiting: Array<() => void> = []
-  return async function run<T>(fn: () => Promise<T>): Promise<T> {
-    if (active >= size) await new Promise<void>((resolve) => waiting.push(resolve))
-    active += 1
-    try {
-      return await fn()
-    } finally {
-      active -= 1
-      waiting.shift()?.()
-    }
+  return {
+    acquire(): Promise<void> {
+      if (active < size) {
+        active += 1
+        return Promise.resolve()
+      }
+      return new Promise<void>((resolve) => waiting.push(resolve))
+    },
+    release() {
+      const next = waiting.shift()
+      if (next) next()
+      else active = Math.max(0, active - 1)
+    },
   }
+}
+
+type Outcome = "done" | "blocked" | "failed" | "unmarked" | "error"
+type WakeMode = "mentions" | "any"
+type TurnKind = "task" | "message" | "wake"
+type TrackState = "queued" | "working" | "waiting" | "retrying" | "done" | "blocked" | "failed" | "unmarked"
+
+type BoardRow = {
+  seq: number
+  agent: string
+  text: string
+  time: string
+  to?: string
+  /** Members (and "@all" / "lead") this row @mentions. */
+  mentions?: string[]
+  /** task | message (lead) · post | ask (member, may wake) · report | system (never wake). */
+  kind?: string
 }
 
 type Member = {
@@ -365,16 +415,36 @@ type Member = {
   lastMs?: number
   tokensIn?: number
   tokensOut?: number
-  /** Transient: what the member is doing right now (tool / shell). Not persisted. */
+  /** "mentions": woken by posts that @mention it (default). "any": by any member post. */
+  wakeMode: WakeMode
+  /** Board cursor: the newest row this member has been shown. */
+  lastReadSeq: number
+  /** Result of the last turn and its one-line summary. */
+  outcome?: Outcome
+  summary?: string
+  retries?: number
+  // ---- transient (never persisted) ----
+  /** What the member is doing right now (tool / shell). */
   activity?: { text: string; time: string }
+  /** Parked in swarm_wait / swarm_ask. */
+  waiting?: boolean
+  waitingSince?: string
+  waitingFor?: string
+  lastProgressAt?: number
+  wave?: Wave
+  slot?: { held: boolean }
+  parked?: { done(row?: BoardRow): void }
+  wakers?: string[]
 }
+
+const TRANSIENT_KEYS = ["activity", "waiting", "waitingSince", "waitingFor", "lastProgressAt", "wave", "slot", "parked", "wakers"] as const
 
 type RosterFile = {
   title: string
   createdAt: string
   boardSeq: number
   goal?: string
-  members: Record<string, Omit<Member, "activity">>
+  members: Record<string, any>
 }
 
 type RunSummary = {
@@ -382,8 +452,62 @@ type RunSummary = {
   goal: string
   startedAt: string
   endedAt?: string
-  members: Array<{ name: string; role: Role; status: "queued" | "working" | "ok" | "failed"; ms?: number }>
+  members: Array<{
+    name: string
+    role: Role
+    status: "queued" | "working" | "ok" | "failed"
+    ms?: number
+    outcome?: Outcome
+    retries?: number
+  }>
 }
+
+type MemberResult = {
+  member: string
+  role: Role
+  kind: TurnKind
+  status: "ok" | "failed"
+  outcome: Outcome
+  summary: string
+  report: string
+  retries: number
+  ms: number
+  input: number
+  output: number
+  wakers?: string[]
+  delivered?: "in-turn"
+}
+
+type Track = {
+  name: string
+  role: Role
+  kind: TurnKind
+  state: TrackState
+  startedAt?: number
+  endedAt?: number
+  summary?: string
+  retries: number
+}
+
+/** One lead action (swarm_run / swarm_send) and every turn it causes, peer wakes included. */
+type Wave = {
+  id: string
+  kind: "run" | "send"
+  goal: string
+  parentID: string
+  startedAt: number
+  aborted: boolean
+  closed: boolean
+  wakes: number
+  perMember: Map<string, number>
+  suppressed: Array<{ member: string; from: string[] }>
+  pending: Set<Promise<MemberResult>>
+  peer: MemberResult[]
+  track: Map<string, Track>
+  changed(): void
+}
+
+type ToolHooksIn = { progress?: (update: Record<string, any>) => Promise<void> | void; signal?: AbortSignal }
 
 type Swarm = {
   key: string
@@ -392,13 +516,16 @@ type Swarm = {
   buildState(): Promise<any>
   ensureUi(): Promise<number>
   closeUi(): Promise<void>
-  runTasks(goal: string, tasks: any[], parentID: string): Promise<{ content: string; metadata: any }>
-  send(to: string, text: string, wake: boolean, parentID: string): Promise<string>
+  runTasks(goal: string, tasks: any[], parentID: string, hooks?: ToolHooksIn): Promise<{ content: string; metadata: any }>
+  send(to: string, text: string, wake: boolean, parentID: string, hooks?: ToolHooksIn): Promise<{ content: string; metadata: any }>
   dashboard(): Promise<string>
   status(): string
   kill(names: string[]): Promise<string>
-  post(agent: string, text: string): Promise<number>
-  board(since?: number, limit?: number): Promise<any[]>
+  post(agent: string, text: string, to?: string): Promise<{ seq: number; notes: string[] }>
+  read(member: Member, limit?: number): Promise<string>
+  wait(member: Member, timeoutMs: number, from?: string, signal?: AbortSignal): Promise<string>
+  ask(member: Member, to: string, question: string, timeoutMs: number, signal?: AbortSignal): Promise<string>
+  board(since?: number, limit?: number): Promise<BoardRow[]>
   head(): number
   memberBySession(sessionID: string): Member | undefined
   touch(): void
@@ -406,13 +533,136 @@ type Swarm = {
 
 const MAX_REPORT = 60_000
 
+const RESULT_RE = /^[ \t>*_`#-]*RESULT\b[*_`]*\s*[:=]?\s*[*_`]*\s*(DONE|BLOCKED|FAILED)\b[*_`]*\s*[:—–-]*\s*(.*)$/gim
+
+/** Reads the member's result marker: the LAST "RESULT: DONE|BLOCKED|FAILED — summary" line. */
+function parseResult(text: string): { outcome: "done" | "blocked" | "failed" | "unmarked"; summary: string } {
+  let last: RegExpMatchArray | undefined
+  for (const match of text.matchAll(RESULT_RE)) last = match
+  if (!last) {
+    const firstLine = text.split("\n").find((line) => line.trim()) ?? ""
+    return { outcome: "unmarked", summary: oneLine(firstLine, 200) }
+  }
+  const outcome = last[1].toLowerCase() as "done" | "blocked" | "failed"
+  let summary = last[2].replace(/[*_`]+$/g, "").trim()
+  if (!summary) {
+    const before = text.slice(0, last.index ?? 0).split("\n").filter((line) => line.trim())
+    summary = before.at(-1) ?? ""
+  }
+  return { outcome, summary: oneLine(summary, 300) }
+}
+
+/** Drops the RESULT line(s) from a report, for quoting it elsewhere. */
+function stripResult(text: string): string {
+  return text.replace(RESULT_RE, "").trim()
+}
+
+function escapeRe(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+/**
+ * @mentions: "@name" / "@all" at the start of a word,
+ * case-insensitive, not followed by more name characters. Returns canonical names.
+ */
+function findMentions(text: string, names: Iterable<string>): string[] {
+  if (!text.includes("@")) return []
+  const found: Array<{ name: string; at: number }> = []
+  for (const name of new Set([...names, "all", "lead"])) {
+    const re = new RegExp(`(?:^|[^\\p{L}\\p{N}_@.\\-])@${escapeRe(name)}(?![\\p{L}\\p{N}_\\-])`, "iu")
+    const match = re.exec(text)
+    if (match) found.push({ name: name === "all" ? "@all" : name, at: match.index })
+  }
+  // In the order they appear in the text, so the first one addressed becomes the row's "to".
+  return found.sort((a, b) => a.at - b.at).map((item) => item.name)
+}
+
+function fmtDur(ms: number | undefined): string {
+  if (ms === undefined || !Number.isFinite(ms)) return "-"
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`
+  return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`
+}
+
+function clip(value: string, max: number): string {
+  return value.length > max ? `${value.slice(0, Math.max(0, max - 1))}…` : value
+}
+
+const GLYPH: Record<TrackState | "stuck", string> = {
+  queued: "○",
+  working: "◉",
+  waiting: "◷",
+  retrying: "↻",
+  done: "✓",
+  blocked: "◐",
+  failed: "✕",
+  unmarked: "?",
+  stuck: "⚠",
+}
+
+const OUTCOME_LABEL: Record<Outcome, string> = {
+  done: "DONE",
+  blocked: "BLOCKED",
+  failed: "FAILED",
+  unmarked: "NO RESULT",
+  error: "FAILED",
+}
+
+function trackStateOf(outcome: Outcome): TrackState {
+  if (outcome === "done") return "done"
+  if (outcome === "blocked") return "blocked"
+  if (outcome === "unmarked") return "unmarked"
+  return "failed"
+}
+
+function nudgeFor(outcome: Outcome, summary: string): string {
+  if (outcome === "unmarked") {
+    return [
+      "You ended your turn without the required result line.",
+      "If the task is complete, verify it now and end with: RESULT: DONE — <one-line summary>.",
+      "If it is not complete, keep working and finish it in this turn.",
+      "If you truly cannot finish, end with: RESULT: BLOCKED — <what you need and from whom>.",
+    ].join("\n")
+  }
+  if (outcome === "error") {
+    return [
+      `Your previous turn stopped with an error: ${oneLine(summary, 300)}`,
+      "Continue the same task from where you left off. First check what is already done (files, board) and do not redo finished steps.",
+      "If the same thing fails again, work around it. Finish with a RESULT line.",
+    ].join("\n")
+  }
+  return [
+    `You reported ${outcome.toUpperCase()}: ${oneLine(summary, 300)}`,
+    "Make one more serious attempt before giving up:",
+    "- re-read the task and check the board for teammates' findings (swarm_read);",
+    "- ask the teammate who could unblock you (swarm_ask), or try a different approach.",
+    "Then end with RESULT: DONE — <summary>, or if it is still impossible, RESULT: BLOCKED — <exactly what is needed and from whom>.",
+  ].join("\n")
+}
+
 export default Plugin.define({
   id: "swarm",
   async setup(ctx) {
     const options: any = ctx.options ?? {}
-    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 20 * 60 * 1000
-    const concurrency = Number(options.concurrency) > 0 ? Number(options.concurrency) : 4
+    const num = (value: any, fallback: number, min = 0) => (Number.isFinite(Number(value)) && Number(value) >= min ? Number(value) : fallback)
+    const timeoutMs = num(options.timeoutMs, 20 * 60 * 1000, 1)
+    const concurrency = Math.floor(num(options.concurrency, 4, 1))
     const defaultDesign = typeof options.ui === "string" ? options.ui : DEFAULT_DESIGN
+    /** Extra continue-turns for a member that ends without DONE (no marker, BLOCKED, FAILED, error, timeout). */
+    const maxRetries = Math.floor(num(options.retries, 1))
+    /** A working member with no activity for this long is flagged as stuck. */
+    const stuckMs = num(options.stuckMinutes, 10, 0.0001) * 60 * 1000
+    /** Peer auto-wakes per wave, and per member per wave: the ping-pong brake. */
+    const maxAutoWakes = Math.floor(num(options.maxAutoWakes, 6))
+    const maxWakesPerMember = Math.floor(num(options.maxWakesPerMember, 2))
+    const waitDefaultMs = num(options.waitSeconds, 120, 0.001) * 1000
+    const askDefaultMs = num(options.askSeconds, 300, 0.001) * 1000
+    /** Report characters per member in the lead's output, and the total budget per wave. */
+    const reportChars = Math.floor(num(options.reportChars, 1500, 200))
+    const outputChars = Math.floor(num(options.outputChars, 9000, 1000))
+    const notify = options.notify === true
 
     const root = ctx.location.directory
     const swarmRoot = join(root, ".swarm")
@@ -436,17 +686,24 @@ export default Plugin.define({
       const memberLocks = new Map<string, Promise<unknown>>()
       const limit = semaphore(concurrency)
       const runs: RunSummary[] = []
+      /** The board, cached in memory; board.jsonl is written through and never re-read. */
+      const boardRows: BoardRow[] = []
+      const waiters = new Set<{ name: string; match(row: BoardRow): boolean; done(row?: BoardRow): void }>()
+      const wakeQueued = new Set<string>()
       let boardSeq = 0
       let lastGoal = ""
       let rosterCreated = new Date().toISOString()
       let saveChain: Promise<void> = Promise.resolve()
+      let saveQueued: Promise<void> | undefined
       let boardChain: Promise<void> = Promise.resolve()
       let self: Swarm
 
       // --- change notification for the live UI (server-sent events) ---------
       const listeners = new Set<() => void>()
       let notifyTimer: any
+      let version = 0
       function touch() {
+        version += 1
         if (notifyTimer) return
         notifyTimer = setTimeout(() => {
           notifyTimer = undefined
@@ -462,14 +719,28 @@ export default Plugin.define({
 
       async function loadRoster() {
         try {
+          const text = await readFile(boardPath, "utf8")
+          for (const line of text.split("\n")) {
+            if (!line.trim()) continue
+            try {
+              const row = JSON.parse(line)
+              if (!Number.isFinite(row?.seq)) continue
+              boardRows.push(row)
+              if (row.seq > boardSeq) boardSeq = Number(row.seq)
+            } catch {}
+          }
+          boardRows.sort((a, b) => a.seq - b.seq)
+        } catch {}
+        try {
           const raw = JSON.parse(await readFile(rosterPath, "utf8"))
-          boardSeq = Number.isFinite(raw?.boardSeq) ? Number(raw.boardSeq) : 0
+          if (Number.isFinite(raw?.boardSeq)) boardSeq = Math.max(boardSeq, Number(raw.boardSeq))
           lastGoal = typeof raw?.goal === "string" ? raw.goal : ""
           rosterCreated = typeof raw?.createdAt === "string" ? raw.createdAt : rosterCreated
           for (const [name, value] of Object.entries<any>(raw?.members ?? {})) {
             if (!value || typeof value !== "object") continue
             const role: Role = (ROLES as readonly string[]).includes(value.role) ? value.role : "research"
             const str = (v: any) => (typeof v === "string" ? v : undefined)
+            const outcome = ["done", "blocked", "failed", "unmarked", "error"].includes(value.outcome) ? (value.outcome as Outcome) : undefined
             members.set(name, {
               name,
               role,
@@ -487,17 +758,13 @@ export default Plugin.define({
               lastMs: Number(value.lastMs) || undefined,
               tokensIn: Number(value.tokensIn) || 0,
               tokensOut: Number(value.tokensOut) || 0,
+              wakeMode: value.wakeMode === "any" ? "any" : "mentions",
+              // Rosters written before cursors existed: treat the board as read.
+              lastReadSeq: Number.isFinite(value.lastReadSeq) ? Number(value.lastReadSeq) : boardSeq,
+              outcome,
+              summary: str(value.summary),
+              retries: Number(value.retries) || 0,
             })
-          }
-        } catch {}
-        try {
-          const text = await readFile(boardPath, "utf8")
-          for (const line of text.split("\n")) {
-            if (!line.trim()) continue
-            try {
-              const row = JSON.parse(line)
-              if (Number.isFinite(row?.seq) && row.seq > boardSeq) boardSeq = Number(row.seq)
-            } catch {}
           }
         } catch {}
         try {
@@ -516,6 +783,8 @@ export default Plugin.define({
                   role: r.role,
                   status: r.status === "ok" ? "ok" : "failed",
                   ms: Number(r.ms) || undefined,
+                  outcome: r.outcome,
+                  retries: Number(r.retries) || 0,
                 })),
               })
             } catch {}
@@ -525,36 +794,53 @@ export default Plugin.define({
         } catch {}
       }
 
+      /**
+       * Write-through roster save. Calls that arrive while a write is queued share it, so a
+       * burst of state changes costs one write; the snapshot is taken when the write starts.
+       */
       function saveRoster(): Promise<void> {
-        const plain: Record<string, Omit<Member, "activity">> = {}
-        for (const [name, member] of members) {
-          const { activity: _activity, ...rest } = member
-          plain[name] = rest
-        }
-        const snapshot: RosterFile = {
-          title: basename(root) || "swarm",
-          createdAt: rosterCreated,
-          boardSeq,
-          goal: lastGoal,
-          members: plain,
-        }
         touch()
-        saveChain = saveChain
+        if (saveQueued) return saveQueued
+        const queued: Promise<void> = saveChain
           .then(async () => {
+            saveQueued = undefined
+            const plain: Record<string, any> = {}
+            for (const [name, member] of members) {
+              const copy: any = { ...member }
+              for (const transient of TRANSIENT_KEYS) delete copy[transient]
+              plain[name] = copy
+            }
+            const snapshot: RosterFile = { title: basename(root) || "swarm", createdAt: rosterCreated, boardSeq, goal: lastGoal, members: plain }
             await mkdir(swarmDir, { recursive: true })
             const tmp = `${rosterPath}.tmp`
             await writeFile(tmp, JSON.stringify(snapshot, null, 2), "utf8")
             await rename(tmp, rosterPath)
           })
           .catch(() => {})
-        return saveChain
+        saveQueued = queued
+        saveChain = queued
+        return queued
       }
 
-      function boardAppend(agent: string, text: string, to?: string): Promise<number> {
+      /** Appends to the in-memory board (sync), resolves matching waiters, writes through. */
+      function appendRow(agent: string, text: string, opts: { to?: string; mentions?: string[]; kind?: string } = {}) {
         boardSeq += 1
-        const seq = boardSeq
-        const row: any = { seq, agent, text, time: new Date().toISOString() }
+        const row: BoardRow = { seq: boardSeq, agent, text, time: new Date().toISOString() }
+        const mentions = opts.mentions?.length ? [...new Set(opts.mentions)] : undefined
+        const to = opts.to ?? (mentions ? (mentions.includes("@all") ? "@all" : mentions[0]) : undefined)
         if (to) row.to = to
+        if (mentions) row.mentions = mentions
+        if (opts.kind) row.kind = opts.kind
+        boardRows.push(row)
+        const poster = members.get(agent)
+        if (poster) poster.lastProgressAt = Date.now()
+        const resolved: string[] = []
+        for (const waiter of [...waiters]) {
+          if (waiter.match(row)) {
+            resolved.push(waiter.name)
+            waiter.done(row)
+          }
+        }
         // Serialise writes so rows land in seq order even when members post at once.
         boardChain = boardChain
           .then(async () => {
@@ -562,32 +848,92 @@ export default Plugin.define({
             await appendFile(boardPath, `${JSON.stringify(row)}\n`, "utf8")
           })
           .catch(() => {})
-        return boardChain.then(() => {
-          touch()
-          return seq
-        })
+        touch()
+        const written = boardChain.then(() => row.seq)
+        return { row, resolved, written }
       }
 
-      async function boardRead(since = 0, limitRows = 40): Promise<any[]> {
-        await boardChain
-        try {
-          const text = await readFile(boardPath, "utf8")
-          const rows: any[] = []
-          for (const line of text.split("\n")) {
-            if (!line.trim()) continue
-            try {
-              const row = JSON.parse(line)
-              if (Number(row?.seq) > since) rows.push(row)
-            } catch {}
-          }
-          return rows.slice(-Math.max(1, limitRows))
-        } catch {
-          return []
-        }
+      function boardAppend(agent: string, text: string, opts: { to?: string; mentions?: string[]; kind?: string } = {}): Promise<number> {
+        return appendRow(agent, text, opts).written
       }
+
+      /** Rows with seq greater than `seq` (the board is ordered by seq). */
+      function rowsAfter(seq: number): BoardRow[] {
+        let i = boardRows.length
+        while (i > 0 && boardRows[i - 1].seq > seq) i -= 1
+        return boardRows.slice(i)
+      }
+
+      async function boardRead(since = 0, limitRows = 40): Promise<BoardRow[]> {
+        return rowsAfter(since).slice(-Math.max(1, limitRows))
+      }
+
+      function mentionsMember(row: BoardRow, name: string): boolean {
+        if (row.to === name || row.to === "@all") return true
+        const lower = name.toLowerCase()
+        return !!row.mentions?.some((mention) => mention === "@all" || mention.toLowerCase() === lower)
+      }
+
+      /** Does this row ask for this member's attention (per its wake mode)? */
+      function relevantTo(row: BoardRow, member: Member): boolean {
+        if (row.agent === member.name) return false
+        return mentionsMember(row, member.name) || member.wakeMode === "any"
+      }
+
+      /** Rows that may start a peer turn: member posts and asks, never system/report rows. */
+      const wakeable = (row: BoardRow) => row.kind === "post" || row.kind === "ask"
+
+      function unreadFor(member: Member): BoardRow[] {
+        return rowsAfter(member.lastReadSeq).filter((row) => row.agent !== member.name)
+      }
+
+      function isStuck(member: Member, now = Date.now()): boolean {
+        if (member.status !== "working" || member.waiting) return false
+        const last = member.lastProgressAt ?? (member.startedAt ? new Date(member.startedAt).getTime() : now)
+        return now - last > stuckMs
+      }
+
+      function attentionList(now = Date.now()) {
+        const items: Array<{ id: string; kind: string; member: string; text: string; since: string | null }> = []
+        for (const member of members.values()) {
+          if (isStuck(member, now)) {
+            const last = member.lastProgressAt ?? new Date(member.startedAt ?? now).getTime()
+            items.push({
+              id: `stuck:${member.name}`,
+              kind: "stuck",
+              member: member.name,
+              text: `no progress for ${fmtDur(now - last)}${member.activity ? ` (last: ${oneLine(member.activity.text, 60)})` : ""}`,
+              since: new Date(last).toISOString(),
+            })
+            continue
+          }
+          if (member.status === "working") continue
+          if (member.outcome === "error" || member.outcome === "failed" || member.status === "failed") {
+            const text = member.summary ?? oneLine(member.lastReport ?? "failed", 160)
+            const quota = /quota|rate.?limit|\b429\b|RESOURCE_EXHAUSTED|insufficient.?credit/i.test(text)
+            items.push({ id: `${quota ? "quota" : "error"}:${member.name}`, kind: quota ? "quota" : "error", member: member.name, text, since: member.finishedAt ?? null })
+          } else if (member.outcome === "blocked") {
+            items.push({ id: `blocked:${member.name}`, kind: "blocked", member: member.name, text: member.summary ?? "blocked", since: member.finishedAt ?? null })
+          } else if (member.outcome === "unmarked") {
+            items.push({
+              id: `unverified:${member.name}`,
+              kind: "unverified",
+              member: member.name,
+              text: "ended without a RESULT line",
+              since: member.finishedAt ?? null,
+            })
+          }
+        }
+        return items
+      }
+
+      let stateCache: { version: number; at: number; value: any } | undefined
 
       async function buildState() {
-        const rows = await boardRead(0, 500)
+        const now = Date.now()
+        // SSE pushes to several tabs at once: reuse a fresh build when nothing changed.
+        if (stateCache && stateCache.version === version && now - stateCache.at < 1000) return stateCache.value
+        const rows = boardRows.slice(-500)
         const lastSeen = new Map<string, string>()
         for (const row of rows) {
           if (typeof row?.agent === "string" && typeof row?.time === "string") lastSeen.set(row.agent, row.time)
@@ -596,10 +942,11 @@ export default Plugin.define({
         const wires = new Map<string, { from: string; to: string; count: number; last: string }>()
         for (const row of rows) {
           const from = typeof row?.agent === "string" ? row.agent : ""
-          const to = typeof row?.to === "string" ? row.to : ""
-          if (!from || !to || typeof row?.time !== "string") continue
-          const targets = to === "@all" ? [...members.keys()] : [to]
-          for (const target of targets) {
+          if (!from || typeof row?.time !== "string") continue
+          const named = row.mentions?.length ? row.mentions : row.to ? [row.to] : []
+          if (named.length === 0) continue
+          const targets = named.includes("@all") ? [...members.keys()] : named
+          for (const target of new Set(targets)) {
             if (!target || target === from) continue
             const wireKey = `${from}\u0000${target}`
             const prev = wires.get(wireKey)
@@ -611,7 +958,6 @@ export default Plugin.define({
             }
           }
         }
-        const now = Date.now()
         const interactions = [...wires.values()]
           .filter((wire) => wire.from === "lead" || wire.to === "lead" || members.has(wire.from) || members.has(wire.to))
           .map((wire) => {
@@ -629,7 +975,7 @@ export default Plugin.define({
           tokensOut += member.tokensOut ?? 0
         }
 
-        return {
+        const value = {
           title: basename(root) || "swarm",
           session: key,
           dir: root,
@@ -656,17 +1002,38 @@ export default Plugin.define({
               tokens: { input: member.tokensIn ?? 0, output: member.tokensOut ?? 0 },
               activity: member.activity ?? null,
               summary: member.lastReport ? oneLine(member.lastReport, 200) : null,
+              // Coordination state (additive).
+              wakeMode: member.wakeMode,
+              unread: unreadFor(member).length,
+              lastReadSeq: member.lastReadSeq,
+              waiting: !!member.waiting,
+              waitingSince: member.waitingSince ?? null,
+              waitingFor: member.waitingFor ?? null,
+              outcome: member.outcome ?? null,
+              result: member.summary ?? null,
+              retries: member.retries ?? 0,
+              stuck: isStuck(member, now),
             })),
-          board: rows.slice(-150).map((row) => ({ seq: row.seq, agent: row.agent, text: row.text, time: row.time, to: row.to ?? null })),
+          board: rows.slice(-150).map((row) => ({
+            seq: row.seq,
+            agent: row.agent,
+            text: row.text,
+            time: row.time,
+            to: row.to ?? null,
+            mentions: row.mentions ?? [],
+            kind: row.kind ?? null,
+          })),
           interactions,
           runs: runs.slice(-12).reverse(),
+          attention: attentionList(now),
         }
+        stateCache = { version, at: now, value }
+        return value
       }
 
       async function memberDetail(name: string) {
         const member = members.get(name)
         if (!member) return undefined
-        const rows = await boardRead(0, 500)
         return {
           name: member.name,
           role: member.role,
@@ -682,10 +1049,19 @@ export default Plugin.define({
           activity: member.activity ?? null,
           report: member.lastReport ?? null,
           session: member.sessionID ?? null,
-          board: rows
-            .filter((row) => row?.agent === name || row?.to === name || row?.to === "@all")
+          wakeMode: member.wakeMode,
+          unread: unreadFor(member).length,
+          lastReadSeq: member.lastReadSeq,
+          waiting: !!member.waiting,
+          outcome: member.outcome ?? null,
+          result: member.summary ?? null,
+          retries: member.retries ?? 0,
+          stuck: isStuck(member),
+          board: boardRows
+            .slice(-500)
+            .filter((row) => row?.agent === name || mentionsMember(row, name))
             .slice(-30)
-            .map((row) => ({ seq: row.seq, agent: row.agent, text: row.text, time: row.time, to: row.to ?? null })),
+            .map((row) => ({ seq: row.seq, agent: row.agent, text: row.text, time: row.time, to: row.to ?? null, mentions: row.mentions ?? [] })),
         }
       }
 
@@ -832,6 +1208,7 @@ export default Plugin.define({
         if (server) await new Promise<void>((resolve) => server.close(() => resolve()))
       }
 
+
       // --- members ----------------------------------------------------------
       async function registerMember(member: Member) {
         const previous = registrations.get(member.agentID)
@@ -842,7 +1219,7 @@ export default Plugin.define({
             agent.description = `${member.role} member of the Swarm hive: ${member.name}`
             agent.mode = "subagent"
             agent.hidden = true
-            agent.system = ROLE_SYSTEM[member.role]
+            agent.system = memberSystem(member.role)
             agent.permissions = rolePermissions(member.role)
             const model = member.model ? parseModel(member.model) : undefined
             if (model) agent.model = model as any
@@ -853,9 +1230,15 @@ export default Plugin.define({
         agentOwner.set(member.agentID, { swarm: self, name: member.name })
       }
 
-      async function createMember(name: string, role: Role, model?: string): Promise<Member> {
+      async function createMember(name: string, role: Role, model?: string, wakeMode?: WakeMode): Promise<Member> {
         const existing = members.get(name)
-        if (existing && existing.role === role && existing.model === model) return existing
+        if (existing && existing.role === role && existing.model === model) {
+          if (wakeMode && existing.wakeMode !== wakeMode) {
+            existing.wakeMode = wakeMode
+            await saveRoster()
+          }
+          return existing
+        }
         if (existing) {
           if (existing.status === "working") {
             throw new Error(`member '${name}' is busy; wait for it before changing its role or model`)
@@ -868,6 +1251,7 @@ export default Plugin.define({
           existing.model = model
           existing.sessionID = undefined
           existing.status = "idle"
+          if (wakeMode) existing.wakeMode = wakeMode
           await registerMember(existing)
           await saveRoster()
           return existing
@@ -882,6 +1266,8 @@ export default Plugin.define({
           status: "idle",
           tokensIn: 0,
           tokensOut: 0,
+          wakeMode: wakeMode ?? "mentions",
+          lastReadSeq: 0,
         }
         members.set(name, member)
         await registerMember(member)
@@ -898,7 +1284,7 @@ export default Plugin.define({
         } as any)
         member.sessionID = session.id
         sessionOwner.set(session.id, self)
-        await saveRoster()
+        void saveRoster()
         return session.id
       }
 
@@ -913,7 +1299,12 @@ export default Plugin.define({
       }
 
       async function turn(sessionID: string, text: string) {
-        await ctx.session.prompt({ sessionID, text } as any)
+        try {
+          await ctx.session.prompt({ sessionID, text } as any)
+        } catch (error: any) {
+          if (error && typeof error === "object") error.swarmPrompt = true
+          throw error
+        }
         let timedOut = false
         try {
           await withTimeout(ctx.session.wait({ sessionID } as any), timeoutMs, () => {
@@ -921,96 +1312,569 @@ export default Plugin.define({
             void ctx.session.interrupt({ sessionID, resume: false } as any).catch(() => {})
           })
         } catch (error: any) {
-          if (timedOut) error.swarmTimeout = true
+          if (timedOut && error && typeof error === "object") error.swarmTimeout = true
           throw error
         }
       }
 
-      function runMember(member: Member, goal: string, prompt: string, parentID: string, onStart?: () => void) {
-        return withMemberLock(member.name, () =>
-          limit(async () => {
-            onStart?.()
-            const started = Date.now()
-            member.status = "working"
-            member.task = prompt
-            member.startedAt = new Date(started).toISOString()
-            member.activity = { text: "starting", time: member.startedAt }
-            await saveRoster()
-            let sessionID = member.sessionID
-            try {
-              if (!sessionID) sessionID = await newSession(member, parentID)
-              const text = [
-                `OVERALL GOAL: ${goal}`,
-                `MESSAGE FROM LEAD: ${prompt}`,
-                `WORKING DIRECTORY: ${root}`,
-                `YOUR NAME IN THE SWARM: ${member.name} (${member.role})`,
-                "",
-                "Constraints:",
-                "- Stay strictly inside your role and this message.",
-                "- Do not spawn other agents or delegate.",
-                "- You may read/update this swarm's board with swarm_board and swarm_post.",
-                "- Verify your work where possible and report exact commands you ran.",
-                "- Finish with a concise report. No filler.",
-              ].join("\n")
-
-              try {
-                await turn(sessionID, text)
-              } catch (error: any) {
-                // A timed-out turn is a real failure: do not silently start it over.
-                if (error?.swarmTimeout) throw error
-                // The stored session may have been deleted outside the swarm; retry once fresh.
-                if (!member.sessionID) throw error
-                sessionOwner.delete(member.sessionID)
-                member.sessionID = undefined
-                sessionID = await newSession(member, parentID)
-                await turn(sessionID, text)
-              }
-
-              const messages = await ctx.session.context({ sessionID } as any)
-              const result = assistantText(messages as any)
-              const report = result.text || "(member produced no text report)"
-              const ms = Date.now() - started
-              member.runs += 1
-              member.status = "idle"
-              member.lastReport = report.slice(0, MAX_REPORT)
-              member.lastMs = ms
-              member.finishedAt = new Date().toISOString()
-              // context() returns the whole conversation, so its token sums are cumulative.
-              member.tokensIn = Math.max(member.tokensIn ?? 0, result.input)
-              member.tokensOut = Math.max(member.tokensOut ?? 0, result.output)
-              member.activity = undefined
-              await saveRoster()
-              await boardAppend(member.name, `done: ${oneLine(report, 280)}`, "lead")
-              return {
-                member: member.name,
-                status: "ok" as const,
-                report,
-                input: result.input,
-                output: result.output,
-                ms,
-              }
-            } catch (error: any) {
-              const message = String(error?.message ?? error)
-              member.status = "failed"
-              member.lastReport = `FAILED: ${message}`
-              member.lastMs = Date.now() - started
-              member.finishedAt = new Date().toISOString()
-              member.activity = undefined
-              await saveRoster()
-              await boardAppend(member.name, `failed: ${oneLine(message, 200)}`, "lead")
-              return {
-                member: member.name,
-                status: "failed" as const,
-                report: message,
-                input: 0,
-                output: 0,
-                ms: Date.now() - started,
-              }
-            }
-          }),
-        )
+      /** One prompt on the member's session; a session deleted outside the swarm is recreated once. */
+      async function runTurn(member: Member, text: string, parentID: string) {
+        let sessionID = member.sessionID ?? (await newSession(member, parentID))
+        try {
+          await turn(sessionID, text)
+        } catch (error: any) {
+          // Only a prompt that could not be delivered means the session is gone. A timed-out or
+          // failed turn is not restarted in a fresh session (that would lose its context).
+          if (!error?.swarmPrompt) throw error
+          sessionOwner.delete(sessionID)
+          member.sessionID = undefined
+          sessionID = await newSession(member, parentID)
+          await turn(sessionID, text)
+        }
       }
 
+      // --- waves: one lead action and everything it causes ------------------
+      function newWave(kind: "run" | "send", goal: string, parentID: string, hooks?: ToolHooksIn): Wave & { finish(): Promise<void> } {
+        let lastEmit = 0
+        let trailing: any
+        let ticker: any
+        const progress = typeof hooks?.progress === "function" ? hooks.progress : undefined
+        const wave: Wave & { finish(): Promise<void> } = {
+          id: `${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`,
+          kind,
+          goal,
+          parentID,
+          startedAt: Date.now(),
+          aborted: false,
+          closed: false,
+          wakes: 0,
+          perMember: new Map(),
+          suppressed: [],
+          pending: new Set(),
+          peer: [],
+          track: new Map(),
+          changed() {
+            touch()
+            if (!progress || wave.closed) return
+            const wait = 250 - (Date.now() - lastEmit)
+            if (wait <= 0) return emit()
+            if (!trailing) trailing = setTimeout(emit, wait)
+          },
+          async finish() {
+            wave.closed = true
+            clearInterval(ticker)
+            clearTimeout(trailing)
+            trailing = undefined
+            if (progress) await Promise.resolve(progress(waveMetadata(wave))).catch(() => {})
+            touch()
+          },
+        }
+        function emit() {
+          clearTimeout(trailing)
+          trailing = undefined
+          lastEmit = Date.now()
+          if (!progress || wave.closed) return
+          try {
+            void Promise.resolve(progress(waveMetadata(wave))).catch(() => {})
+          } catch {}
+        }
+        if (progress) {
+          // Keeps durations and stuck flags moving in the TUI while nothing else changes.
+          ticker = setInterval(emit, 1000)
+          ticker.unref?.()
+        }
+        const signal = hooks?.signal
+        if (signal) {
+          if (signal.aborted) abortWave(wave)
+          else signal.addEventListener("abort", () => abortWave(wave), { once: true })
+        }
+        return wave
+      }
+
+      /** The user stopped the tool call: stop every turn of this wave, start no new ones. */
+      function abortWave(wave: Wave) {
+        if (wave.aborted) return
+        wave.aborted = true
+        for (const member of members.values()) {
+          if (member.wave !== wave) continue
+          member.parked?.done()
+          if (member.status === "working" && member.sessionID) {
+            void ctx.session.interrupt({ sessionID: member.sessionID, resume: false } as any).catch(() => {})
+          }
+        }
+        wave.changed()
+      }
+
+      async function drain(wave: Wave) {
+        while (wave.pending.size) await Promise.allSettled([...wave.pending])
+      }
+
+      function trackOf(wave: Wave, member: Member, kind: TurnKind): Track {
+        const existing = wave.track.get(member.name)
+        if (existing && (existing.state === "queued" || existing.state === "working")) return existing
+        const track: Track = { name: member.name, role: member.role, kind, state: "queued", retries: existing?.retries ?? 0 }
+        wave.track.set(member.name, track)
+        return track
+      }
+
+      function liveState(track: Track): TrackState | "stuck" {
+        const member = members.get(track.name)
+        if (track.state === "working" || track.state === "retrying") {
+          if (member?.waiting) return "waiting"
+          if (member && isStuck(member)) return "stuck"
+        }
+        return track.state
+      }
+
+      function trackLines(wave: Wave): string[] {
+        const tracks = [...wave.track.values()]
+        const width = Math.min(14, Math.max(4, ...tracks.map((t) => t.name.length)))
+        const now = Date.now()
+        return tracks.map((track) => {
+          const member = members.get(track.name)
+          const state = liveState(track)
+          const ms = track.startedAt ? (track.endedAt ?? now) - track.startedAt : undefined
+          let detail = ""
+          if (state === "queued") detail = "queued"
+          else if (state === "waiting") detail = `waiting${member?.waitingFor ? ` for ${member.waitingFor}` : " on the board"}`
+          else if (state === "stuck") detail = `stuck · ${oneLine(member?.activity?.text ?? "no activity", 40)}`
+          else if (state === "working" || state === "retrying")
+            detail = `${state === "retrying" ? `retry ${track.retries} · ` : ""}${oneLine(member?.activity?.text ?? "working", 48)}`
+          else detail = `${OUTCOME_LABEL[state === "done" ? "done" : state === "blocked" ? "blocked" : state === "unmarked" ? "unmarked" : "failed"]} · ${oneLine(track.summary ?? "", 56)}`
+          const tag = track.kind === "wake" ? " ↩" : ""
+          return `${GLYPH[state]} ${clip(track.name, width).padEnd(width)} ${track.role.padEnd(8)} ${fmtDur(ms).padStart(6)}  ${detail}${tag}`
+        })
+      }
+
+      function waveCounts(wave: Wave) {
+        const tracks = [...wave.track.values()]
+        const done = tracks.filter((t) => t.state === "done").length
+        const open = tracks.filter((t) => t.state === "blocked" || t.state === "failed" || t.state === "unmarked").length
+        const running = tracks.length - done - open
+        return { total: tracks.length, done, open, running }
+      }
+
+      function waveMetadata(wave: Wave) {
+        const counts = waveCounts(wave)
+        const elapsed = fmtDur(Date.now() - wave.startedAt)
+        const stuck = [...wave.track.values()].filter((t) => liveState(t) === "stuck").length
+        const title = `⬢ swarm · ${counts.done}/${counts.total} done${counts.open ? ` · ${counts.open} open` : ""}${
+          stuck ? ` · ${stuck} stuck` : ""
+        }${counts.running && !wave.closed ? ` · ${counts.running} running` : ""} · ${elapsed}`
+        const lines = trackLines(wave)
+        return {
+          title,
+          output: lines.join("\n"),
+          swarm: key,
+          wave: wave.id,
+          done: counts.done,
+          open: counts.open,
+          running: wave.closed ? 0 : counts.running,
+          members: [...wave.track.values()].map((track) => ({
+            name: track.name,
+            role: track.role,
+            state: liveState(track),
+            kind: track.kind,
+            ms: track.startedAt ? (track.endedAt ?? Date.now()) - track.startedAt : null,
+            retries: track.retries,
+            summary: track.summary ?? null,
+            activity: members.get(track.name)?.activity?.text ?? null,
+          })),
+        }
+      }
+
+      // --- turns -------------------------------------------------------------
+      function teamLine(member: Member): string {
+        const others = [...members.values()].filter((m) => m.name !== member.name)
+        if (others.length === 0) return "TEAM: you are the only member right now."
+        return `TEAM (address with @name): ${others
+          .map((m) => `${m.name} (${m.role}${m.status === "working" ? (m.waiting ? ", waiting" : ", working") : ""})`)
+          .join(", ")}`
+      }
+
+      function compactRow(row: BoardRow, max = 400): string {
+        return `#${row.seq} ${row.agent}${row.to ? ` → ${row.to === "@all" ? "@all" : `@${row.to}`}` : ""}: ${clip(row.text.replace(/\s+/g, " ").trim(), max)}`
+      }
+
+      /** Shows the member its unread posts that concern it, and moves its cursor to the head. */
+      function boardBrief(member: Member): string[] {
+        const unread = unreadFor(member)
+        member.lastReadSeq = boardSeq
+        // The lead's task row for this very turn is the prompt itself.
+        const relevant = unread.filter((row) => row.kind !== "task" && relevantTo(row, member))
+        const others = unread.length - relevant.length - unread.filter((row) => row.kind === "task" && row.to === member.name).length
+        const lines: string[] = []
+        if (relevant.length) {
+          lines.push("NEW BOARD POSTS FOR YOU:")
+          for (const row of relevant.slice(-8)) lines.push(`  ${compactRow(row)}`)
+          if (relevant.length > 8) lines.push(`  (+${relevant.length - 8} older — swarm_board to see them)`)
+        }
+        if (others > 0) lines.push(`BOARD: ${others} other new post(s) since your last turn (swarm_board to browse).`)
+        return lines
+      }
+
+      function taskPrompt(member: Member, goal: string, prompt: string): string {
+        return [
+          `OVERALL GOAL: ${goal}`,
+          `MESSAGE FROM LEAD: ${prompt}`,
+          `WORKING DIRECTORY: ${root}`,
+          `YOUR NAME IN THE SWARM: ${member.name} (${member.role})`,
+          teamLine(member),
+          ...boardBrief(member),
+          "",
+          "Constraints:",
+          "- Stay strictly inside your role and this message.",
+          "- Do not spawn other agents or delegate. Coordinate with teammates on the board (swarm_read, swarm_post with @mentions, swarm_ask, swarm_wait).",
+          "- Verify your work where possible and report exact commands you ran.",
+          "- Finish with a concise report. No filler.",
+          "- The LAST line must be: RESULT: DONE — <summary> | RESULT: BLOCKED — <what you need> | RESULT: FAILED — <why>",
+        ].join("\n")
+      }
+
+      function wakePrompt(member: Member): string {
+        const unread = unreadFor(member)
+        const relevant = unread.filter((row) => relevantTo(row, member) && row.kind !== "task")
+        member.wakers = [...new Set(relevant.filter((row) => members.has(row.agent)).map((row) => row.agent))]
+        member.lastReadSeq = boardSeq
+        const others = unread.length - relevant.length
+        return [
+          `OVERALL GOAL: ${lastGoal || "(see your earlier task)"}`,
+          `YOU WERE WOKEN BY THE SWARM BOARD. You are ${member.name} (${member.role}).`,
+          teamLine(member),
+          "",
+          "New posts for you:",
+          ...(relevant.length ? relevant.slice(-10).map((row) => `  ${compactRow(row, 1200)}`) : ["  (none left — they may have been answered already)"]),
+          ...(others > 0 ? [`(${others} other new post(s): swarm_board to browse.)`] : []),
+          "",
+          "Do what these posts ask, within your role, then stop. Answer whoever asked: your final message is delivered to them",
+          "(you can also reply earlier with swarm_post and an @mention). Be brief and concrete. Do not start unrelated work.",
+          "The LAST line must be: RESULT: DONE — <summary> | RESULT: BLOCKED — <what you need> | RESULT: FAILED — <why>",
+        ].join("\n")
+      }
+
+      function endRowText(kind: TurnKind, outcome: Outcome, summary: string, report: string): string {
+        if (kind === "wake") {
+          const body = stripResult(report) || summary
+          return `${outcome === "done" ? "reply" : `${OUTCOME_LABEL[outcome].toLowerCase()}`}: ${clip(body, 1500)}${outcome === "done" ? "" : ` (${oneLine(summary, 120)})`}`
+        }
+        if (outcome === "done") return `done: ${oneLine(summary || report, 280)}`
+        if (outcome === "unmarked") return `done (no RESULT line): ${oneLine(report, 260)}`
+        if (outcome === "blocked") return `blocked: ${oneLine(summary, 280)}`
+        return `failed: ${oneLine(summary, 200)}`
+      }
+
+      type TurnSpec = { wave: Wave; kind: TurnKind; label: string; prompt: string | (() => string); onStart?: () => void }
+
+      function runMember(member: Member, spec: TurnSpec): Promise<MemberResult> {
+        const { wave, kind } = spec
+        const track = trackOf(wave, member, kind)
+        wave.changed()
+        const run = withMemberLock(member.name, async (): Promise<MemberResult> => {
+          if (wave.aborted || !members.has(member.name)) {
+            const reason = wave.aborted ? "stopped before it started" : "member was retired"
+            track.state = "failed"
+            track.summary = reason
+            wave.changed()
+            return { member: member.name, role: member.role, kind, status: "failed", outcome: "error", summary: reason, report: reason, retries: 0, ms: 0, input: 0, output: 0 }
+          }
+          await limit.acquire()
+          const slot = { held: true }
+          member.slot = slot
+          member.wave = wave
+          const started = Date.now()
+          let retries = 0
+          let outcome: Outcome = "error"
+          let summary = ""
+          let report = ""
+          let input = 0
+          let output = 0
+          try {
+            spec.onStart?.()
+            track.state = "working"
+            track.startedAt = started
+            track.endedAt = undefined
+            track.summary = undefined
+            member.status = "working"
+            member.task = spec.label
+            member.startedAt = new Date(started).toISOString()
+            member.activity = { text: kind === "wake" ? "reading the board" : "starting", time: member.startedAt }
+            member.lastProgressAt = started
+            void saveRoster()
+            wave.changed()
+            let text = typeof spec.prompt === "function" ? spec.prompt() : spec.prompt
+            for (;;) {
+              let failure: string | undefined
+              try {
+                await runTurn(member, text, wave.parentID)
+              } catch (error: any) {
+                failure = wave.aborted ? "stopped by the user" : String(error?.message ?? error)
+              }
+              if (failure === undefined) {
+                const messages = await ctx.session.context({ sessionID: member.sessionID } as any).catch(() => [])
+                const result = assistantText(messages as any)
+                input = result.input
+                output = result.output
+                report = result.text || "(member produced no text report)"
+                const parsed = parseResult(result.text)
+                outcome = parsed.outcome
+                summary = parsed.summary
+              } else {
+                outcome = "error"
+                summary = failure
+                report = `FAILED: ${failure}`
+              }
+              if (outcome === "done" || retries >= maxRetries || wave.aborted || !members.has(member.name)) break
+              retries += 1
+              track.state = "retrying"
+              track.retries = retries
+              member.activity = { text: `retry ${retries}/${maxRetries} after ${OUTCOME_LABEL[outcome]}`, time: new Date().toISOString() }
+              member.lastProgressAt = Date.now()
+              appendRow(member.name, `↻ retry ${retries}/${maxRetries} after ${OUTCOME_LABEL[outcome]}: ${oneLine(summary, 160)}`, { to: "lead", kind: "system" })
+              wave.changed()
+              text = nudgeFor(outcome, summary)
+            }
+
+            const ms = Date.now() - started
+            member.runs += 1
+            member.status = outcome === "error" || outcome === "failed" ? "failed" : "idle"
+            member.outcome = outcome
+            member.summary = oneLine(summary, 300)
+            member.retries = retries
+            member.lastReport = report.slice(0, MAX_REPORT)
+            member.lastMs = ms
+            member.finishedAt = new Date().toISOString()
+            // context() returns the whole conversation, so its token sums are cumulative.
+            member.tokensIn = Math.max(member.tokensIn ?? 0, input)
+            member.tokensOut = Math.max(member.tokensOut ?? 0, output)
+            member.activity = undefined
+            const wakers = kind === "wake" ? (member.wakers ?? []) : []
+            member.wakers = undefined
+            track.state = trackStateOf(outcome)
+            track.endedAt = Date.now()
+            track.summary = summary
+            track.retries = retries
+            appendRow(member.name, endRowText(kind, outcome, summary, report), wakers.length ? { mentions: wakers, kind: "report" } : { to: "lead", kind: "report" })
+            await saveRoster()
+            wave.changed()
+            return {
+              member: member.name,
+              role: member.role,
+              kind,
+              status: outcome === "done" || outcome === "unmarked" ? "ok" : "failed",
+              outcome,
+              summary,
+              report,
+              retries,
+              ms,
+              input,
+              output,
+              wakers,
+            }
+          } finally {
+            if (slot.held) {
+              slot.held = false
+              limit.release()
+            }
+            if (member.slot === slot) member.slot = undefined
+            if (member.wave === wave) member.wave = undefined
+            member.waiting = false
+            member.parked = undefined
+          }
+        })
+        return run.then((result) => {
+          followUp(member, wave)
+          return result
+        })
+      }
+
+      /** After a turn: posts that mentioned the member while it was busy get it woken again. */
+      function followUp(member: Member, wave: Wave) {
+        if (wave.closed || wave.aborted || !members.has(member.name)) return
+        const pending = unreadFor(member).filter((row) => wakeable(row) && relevantTo(row, member))
+        if (pending.length === 0) return
+        scheduleWake(member, wave, [...new Set(pending.map((row) => row.agent))])
+      }
+
+      /**
+       * Wakes an idle member for board posts. Never the sender, at most one queued wake per
+       * member, and capped per wave and per member per wave so two members cannot ping-pong.
+       */
+      function scheduleWake(target: Member, wave: Wave, from: string[]): string {
+        if (wave.closed || wave.aborted || !members.has(target.name)) return "not woken"
+        if (target.waiting) return "notified (waiting)"
+        if (wakeQueued.has(target.name)) return "wake already queued"
+        if (memberLocks.has(target.name)) return "busy — sees it when its turn ends"
+        const count = wave.perMember.get(target.name) ?? 0
+        if (wave.wakes >= maxAutoWakes || count >= maxWakesPerMember) {
+          wave.suppressed.push({ member: target.name, from })
+          return "not woken (auto-wake cap reached)"
+        }
+        wave.wakes += 1
+        wave.perMember.set(target.name, count + 1)
+        wakeQueued.add(target.name)
+        const promise = runMember(target, {
+          wave,
+          kind: "wake",
+          label: `board: ${from.map((name) => `@${name}`).join(" ")}`,
+          prompt: () => {
+            wakeQueued.delete(target.name)
+            return wakePrompt(target)
+          },
+        })
+        const tracked = promise.then((result) => {
+          wave.peer.push(result)
+          return result
+        })
+        wave.pending.add(tracked)
+        void tracked.finally(() => wave.pending.delete(tracked)).catch(() => {})
+        return "woken"
+      }
+
+      /** Who a member post should reach: mentioned members, @all, and wake-on-any members. */
+      function deliver(row: BoardRow, poster: Member, resolved: string[]): string[] {
+        const notes: string[] = []
+        const wave = poster.wave
+        const mentioned = new Set<string>()
+        if (row.mentions?.includes("@all") || row.to === "@all") for (const name of members.keys()) mentioned.add(name)
+        for (const mention of row.mentions ?? []) {
+          const match = [...members.keys()].find((name) => name.toLowerCase() === mention.toLowerCase())
+          if (match) mentioned.add(match)
+        }
+        if (row.to && members.has(row.to)) mentioned.add(row.to)
+        const all = new Set([...mentioned, ...[...members.values()].filter((m) => m.wakeMode === "any").map((m) => m.name)])
+        all.delete(poster.name)
+        for (const name of all) {
+          const target = members.get(name)!
+          let note: string
+          if (resolved.includes(name)) note = "delivered (it was waiting)"
+          else if (!wave) note = "posted (no active wave to wake it)"
+          else note = scheduleWake(target, wave, [poster.name])
+          if (mentioned.has(name)) notes.push(`@${name} ${note}`)
+        }
+        return notes
+      }
+
+      async function post(agent: string, text: string, to?: string): Promise<{ seq: number; notes: string[] }> {
+        const poster = members.get(agent)
+        // Mentioning yourself addresses nobody.
+        const mentions = findMentions(text, members.keys()).filter((name) => name !== agent)
+        let target = to?.trim() || undefined
+        if (target && target !== "@all" && target !== "lead") {
+          const match = [...members.keys()].find((name) => name.toLowerCase() === target!.replace(/^@/, "").toLowerCase())
+          target = match
+        }
+        if (target && !mentions.includes(target)) mentions.unshift(target)
+        const { row, resolved, written } = appendRow(agent, text, { mentions, kind: poster ? "post" : "message" })
+        const notes = poster ? deliver(row, poster, resolved) : resolved.map((name) => `@${name} delivered (it was waiting)`)
+        await written
+        return { seq: row.seq, notes }
+      }
+
+      async function read(member: Member, limitRows = 30): Promise<string> {
+        const unread = unreadFor(member)
+        member.lastReadSeq = boardSeq
+        await saveRoster()
+        if (unread.length === 0) return `(no unread posts · board head #${boardSeq})`
+        const shown = unread.slice(-Math.max(1, limitRows))
+        const lines = [`${unread.length} unread post(s) · ★ = for you · head #${boardSeq}`]
+        if (shown.length < unread.length) lines.push(`(${unread.length - shown.length} older unread not shown — swarm_board since=${member.lastReadSeq - unread.length})`)
+        for (const row of shown) lines.push(`${mentionsMember(row, member.name) ? "★" : " "} ${compactRow(row, 700)}`)
+        return lines.join("\n")
+      }
+
+      /** Parks a member (releasing its concurrency slot) until a matching row arrives or time runs out. */
+      async function park(member: Member, match: (row: BoardRow) => boolean, ms: number, label: string, signal?: AbortSignal): Promise<BoardRow | undefined> {
+        const slot = member.slot
+        const handBack = !!slot?.held
+        if (handBack && slot) {
+          slot.held = false
+          limit.release()
+        }
+        member.waiting = true
+        member.waitingSince = new Date().toISOString()
+        member.waitingFor = label
+        member.lastProgressAt = Date.now()
+        member.wave?.changed()
+        touch()
+        try {
+          return await new Promise<BoardRow | undefined>((resolve) => {
+            let timer: any
+            const onAbort = () => waiter.done(undefined)
+            const waiter = {
+              name: member.name,
+              match,
+              done(row?: BoardRow) {
+                if (!waiters.has(waiter)) return
+                waiters.delete(waiter)
+                clearTimeout(timer)
+                signal?.removeEventListener("abort", onAbort)
+                resolve(row)
+              },
+            }
+            waiters.add(waiter)
+            member.parked = waiter
+            timer = setTimeout(() => waiter.done(undefined), Math.max(1, ms))
+            if (signal?.aborted || member.wave?.aborted) waiter.done(undefined)
+            else signal?.addEventListener("abort", onAbort, { once: true })
+          })
+        } finally {
+          member.parked = undefined
+          member.waiting = false
+          member.waitingSince = undefined
+          member.waitingFor = undefined
+          member.lastProgressAt = Date.now()
+          if (handBack && slot) {
+            await limit.acquire()
+            slot.held = true
+          }
+          member.wave?.changed()
+          touch()
+        }
+      }
+
+      async function wait(member: Member, ms: number, from?: string, signal?: AbortSignal): Promise<string> {
+        const fromName = from ? [...members.keys(), "lead"].find((name) => name.toLowerCase() === from.replace(/^@/, "").toLowerCase()) : undefined
+        if (from && !fromName) return `swarm_wait: no member named '${from}'. Members: ${[...members.keys()].join(", ")}`
+        const match = (row: BoardRow) => row.kind !== "task" && relevantTo(row, member) && (!fromName || row.agent === fromName)
+        const already = unreadFor(member).some(match)
+        let woke: BoardRow | undefined
+        if (!already) woke = await park(member, match, ms, fromName ? `@${fromName}` : "a mention", signal)
+        if (!already && !woke) {
+          const reason = signal?.aborted || member.wave?.aborted ? "stopped" : `nothing for you after ${fmtDur(ms)}`
+          return `swarm_wait: ${reason}. ${await read(member)}\nContinue with what you can do, or end your turn with a RESULT line.`
+        }
+        return read(member)
+      }
+
+      async function ask(member: Member, to: string, question: string, ms: number, signal?: AbortSignal): Promise<string> {
+        const target = [...members.values()].find((m) => m.name.toLowerCase() === to.replace(/^@/, "").toLowerCase())
+        if (to.replace(/^@/, "").toLowerCase() === "lead") {
+          return "swarm_ask: the lead cannot answer mid-wave. Put the question in your final message and end with RESULT: BLOCKED — <question>."
+        }
+        if (!target) return `swarm_ask: no member named '${to}'. Members: ${[...members.keys()].filter((n) => n !== member.name).join(", ") || "(none)"}`
+        if (target.name === member.name) return "swarm_ask: you cannot ask yourself."
+        const text = findMentions(question, [target.name]).includes(target.name) ? question : `@${target.name} ${question}`
+        const mentions = findMentions(text, members.keys()).filter((name) => name !== member.name)
+        const { row, resolved } = appendRow(member.name, text, { to: target.name, mentions, kind: "ask" })
+        const notes = deliver(row, member, resolved)
+        const answer = await park(
+          member,
+          (reply) => reply.seq > row.seq && reply.agent === target.name && mentionsMember(reply, member.name),
+          ms,
+          `@${target.name}`,
+          signal,
+        )
+        if (!answer) {
+          const state = notes.find((note) => note.startsWith(`@${target.name}`)) ?? ""
+          return `swarm_ask: no reply from ${target.name} within ${fmtDur(ms)} (${state.replace(`@${target.name} `, "") || "not reached"}). It may answer later — check swarm_read. Continue without it if you can.`
+        }
+        if (answer.seq > member.lastReadSeq && rowsAfter(member.lastReadSeq).every((r) => r.seq >= answer.seq || r.agent === member.name)) {
+          member.lastReadSeq = answer.seq
+        }
+        return `#${answer.seq} ${target.name} answered:\n${answer.text}`
+      }
+
+      // --- text output ---------------------------------------------------------
       function clock(iso: string): string {
         const date = new Date(iso)
         if (Number.isNaN(date.getTime())) return "--:--"
@@ -1029,24 +1893,34 @@ export default Plugin.define({
         return `${Math.round(hours / 24)}d ago`
       }
 
+      function memberGlyph(member: Member): string {
+        if (isStuck(member)) return GLYPH.stuck
+        if (member.status === "working") return member.waiting ? GLYPH.waiting : GLYPH.working
+        if (member.status === "failed") return GLYPH.failed
+        if (member.outcome === "blocked") return GLYPH.blocked
+        if (member.outcome === "unmarked") return GLYPH.unmarked
+        if (member.outcome === "done") return GLYPH.done
+        return GLYPH.queued
+      }
+
       async function dashboard(): Promise<string> {
-        const rows = await boardRead(0, 500)
+        const rows = boardRows.slice(-500)
         const lastSeen = new Map<string, string>()
         for (const row of rows) if (typeof row?.agent === "string") lastSeen.set(row.agent, row.time)
 
         const title = basename(root) || "swarm"
-        const inner = 56
-        const box = (text: string) => `│ ${text.padEnd(inner)} │`
-        const top = `┌${"─".repeat(inner + 2)}┐`
-        const bottom = `└${"─".repeat(inner + 2)}┘`
+        const inner = 62
+        const box = (text: string) => `│ ${clip(text, inner).padEnd(inner)} │`
         const out: string[] = []
+        const working = [...members.values()].filter((m) => m.status === "working").length
+        const attention = attentionList()
 
-        out.push(top)
-        out.push(box(`⬢ SWARM  ${title}`.slice(0, inner)))
-        out.push(box(`session · ${key.slice(0, 24)}`))
-        if (lastGoal) out.push(box(`goal · ${oneLine(lastGoal, inner - 9)}`))
-        out.push(box(`${members.size} member(s) · ${rows.length} board message(s) · head #${boardSeq}`.slice(0, inner)))
-        out.push(bottom)
+        out.push(`╭${"─".repeat(inner + 2)}╮`)
+        out.push(box(`⬢ SWARM  ${title}`))
+        out.push(box(`session ${key.slice(0, 28)} · head #${boardSeq}`))
+        if (lastGoal) out.push(box(`goal  ${oneLine(lastGoal, inner - 6)}`))
+        out.push(box(`${members.size} member(s) · ${working} working · ${attention.length} need attention`))
+        out.push(`╰${"─".repeat(inner + 2)}╯`)
 
         if (members.size === 0) {
           out.push("", "  The hive is empty.", "", "  Give the lead a task — it will invent names and grow the team.", "")
@@ -1055,26 +1929,35 @@ export default Plugin.define({
         }
 
         out.push("", "  MEMBERS")
-        out.push("  ──────────────────────────────────────────────────────────")
-        out.push("  NAME          ROLE      RUNS   STATE      LAST")
+        out.push(`  ${"─".repeat(inner)}`)
+        out.push("    NAME          ROLE      RUNS  STATE     UNREAD  LAST")
         const ordered = [...members.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
         for (const member of ordered) {
-          const glyph = member.status === "working" ? "◉" : member.status === "failed" ? "✕" : "○"
+          const state = member.status === "working" ? (member.waiting ? "waiting" : "working") : member.status
           out.push(
-            `  ${member.name.slice(0, 12).padEnd(13)} ${member.role.padEnd(9)} ${String(member.runs).padEnd(6)} ${`${glyph} ${member.status}`.padEnd(10)} ${ago(lastSeen.get(member.name) ?? member.createdAt)}`,
+            `  ${memberGlyph(member)} ${clip(member.name, 13).padEnd(13)} ${member.role.padEnd(9)} ${String(member.runs).padEnd(5)} ${state.padEnd(9)} ${String(unreadFor(member).length).padEnd(7)} ${ago(lastSeen.get(member.name) ?? member.createdAt)}`,
           )
-          if (member.status === "working" && member.activity) out.push(`                ↳ ${oneLine(member.activity.text, 52)}`)
+          if (member.status === "working" && member.activity && !member.waiting) out.push(`      ↳ ${oneLine(member.activity.text, 56)}`)
+          else if (member.waiting) out.push(`      ↳ waiting for ${member.waitingFor ?? "a mention"}`)
+          else if (member.outcome && member.summary) out.push(`      ↳ ${OUTCOME_LABEL[member.outcome]} · ${oneLine(member.summary, 50)}`)
         }
-        out.push("", "  ○ idle   ◉ working   ✕ failed")
+        out.push("", "  ○ idle  ◉ working  ◷ waiting  ✓ done  ◐ blocked  ✕ failed  ? no result  ⚠ stuck")
+
+        if (attention.length) {
+          out.push("", "  NEEDS ATTENTION")
+          out.push(`  ${"─".repeat(inner)}`)
+          for (const item of attention) out.push(`  ! ${item.kind.padEnd(10)} ${clip(item.member, 12).padEnd(12)} ${oneLine(item.text, 40)}`)
+        }
 
         out.push("", "  BOARD · latest 8")
-        out.push("  ──────────────────────────────────────────────────────────")
+        out.push(`  ${"─".repeat(inner)}`)
         if (rows.length === 0) {
           out.push("  (no messages yet)")
         } else {
           for (const row of rows.slice(-8)) {
-            const text = oneLine(String(row?.text ?? ""), 62)
-            out.push(`  #${String(row?.seq ?? "?").padEnd(3)} ${clock(String(row?.time ?? ""))}  ${String(row?.agent ?? "?").slice(0, 10).padEnd(10)} ${text}`)
+            const arrow = row.to ? `→${row.to === "@all" ? "all" : clip(row.to, 8)}` : ""
+            const text = oneLine(String(row?.text ?? ""), 50)
+            out.push(`  #${String(row?.seq ?? "?").padEnd(4)} ${clock(String(row?.time ?? ""))} ${clip(String(row?.agent ?? "?"), 9).padEnd(9)} ${arrow.padEnd(10)} ${text}`)
           }
         }
 
@@ -1082,9 +1965,113 @@ export default Plugin.define({
         return out.join("\n")
       }
 
-      async function runTasks(goal: string, tasks: any[], parentID: string) {
+      /** The structured wave summary the lead reads: table, open items, next step, compact reports. */
+      function formatWave(wave: Wave, results: Array<MemberResult & { index?: number; reportPath?: string }>, problems: string[], reportsDir?: string): {
+        text: string
+        open: Array<{ member: string; outcome: Outcome; summary: string }>
+      } {
+        const ok = results.filter((r) => r.status === "ok").length
+        // A peer wake (answering a teammate) never finishes a member's own task, so the two are
+        // judged separately: every task turn that is not DONE, plus each member's LAST peer turn
+        // when that one is not DONE.
+        const dedup: Array<{ member: string; outcome: Outcome; summary: string }> = results
+          .filter((r) => r.outcome !== "done")
+          .map((r) => ({ member: r.member, outcome: r.outcome, summary: r.summary }))
+        const lastPeer = new Map<string, MemberResult>()
+        for (const peer of wave.peer) lastPeer.set(peer.member, peer)
+        for (const peer of lastPeer.values()) {
+          if (peer.outcome !== "done") dedup.push({ member: peer.member, outcome: peer.outcome, summary: `(peer turn) ${peer.summary}` })
+        }
+
+        const width = Math.min(14, Math.max(4, ...results.map((r) => r.member.length), ...wave.peer.map((r) => r.member.length)))
+        const hasPeers = wave.peer.length > 0
+        const row = (r: MemberResult, prefix = "") =>
+          `  ${GLYPH[trackStateOf(r.outcome)]} ${(prefix + clip(r.member, width)).padEnd(width + (hasPeers ? 2 : 0))} ${r.role.padEnd(8)} ${fmtDur(r.ms).padStart(6)}  ${OUTCOME_LABEL[r.outcome].padEnd(9)} ${oneLine(r.summary, 64)}${r.retries ? `  ↻${r.retries}` : ""}${
+            r.delivered ? "  (delivered in-turn)" : ""
+          }`
+
+        const lines: string[] = [
+          `⬢ SWARM ${wave.kind === "run" ? "wave" : "message"} ${wave.id} — ${results.length} member(s), ${ok} ok, ${results.length - ok} failed · ${dedup.length} open · ${fmtDur(Date.now() - wave.startedAt)}`,
+          `goal: ${oneLine(wave.goal, 200)}`,
+        ]
+        if (reportsDir) lines.push(`reports: ${reportsDir}/`)
+        lines.push("")
+        for (const problem of problems) lines.push(`! ${problem}`)
+        if (problems.length) lines.push("")
+        for (const result of results) lines.push(row(result))
+        if (wave.peer.length) {
+          lines.push("  peer turns (woken by board @mentions):")
+          for (const result of wave.peer) lines.push(row(result, "↩ ") + (result.wakers?.length ? `  ← ${result.wakers.map((n) => `@${n}`).join(" ")}` : ""))
+        }
+        lines.push("")
+        if (dedup.length) {
+          lines.push(`OPEN — ${dedup.length} item(s); the goal is NOT finished:`)
+          for (const item of dedup) {
+            const hint =
+              item.outcome === "blocked"
+                ? "unblock it with what it needs (swarm_send) or reassign"
+                : item.outcome === "unmarked"
+                  ? "no RESULT line — check its report and verify"
+                  : "re-dispatch with a fix or a smaller task"
+            lines.push(`  • ${item.member} ${OUTCOME_LABEL[item.outcome]}: ${oneLine(item.summary, 140)} → ${hint}`)
+          }
+        } else {
+          lines.push("ALL DONE ✓ — every member reported RESULT: DONE.")
+        }
+        if (wave.suppressed.length) {
+          const byMember = new Map<string, number>()
+          for (const s of wave.suppressed) byMember.set(s.member, (byMember.get(s.member) ?? 0) + 1)
+          lines.push(`note: auto-wake cap reached — unread mentions left for ${[...byMember].map(([n, c]) => `${n} (${c})`).join(", ")}; swarm_send them if it matters.`)
+        }
+        const stuck = attentionList().filter((item) => item.kind === "stuck")
+        if (stuck.length) lines.push(`note: stuck → ${stuck.map((item) => `${item.member} (${item.text})`).join(", ")}`)
+        lines.push(
+          dedup.length
+            ? "NEXT: resolve every open item (re-dispatch, unblock or reassign), then verify the goal end to end before you finish."
+            : "NEXT: verify the goal end to end (have a test/review member run the tests, build or typecheck) unless this wave already did; then finish.",
+        )
+
+        // Compact reports, inside one budget for the whole wave so the lead's context stays small.
+        const all = [...results, ...wave.peer]
+        if (all.length) {
+          lines.push("", "─── reports ───")
+          const each = Math.max(300, Math.min(reportChars, Math.floor(outputChars / all.length)))
+          all.forEach((result, i) => {
+            const path = (result as any).reportPath as string | undefined
+            const budget = result.outcome === "done" ? each : Math.min(each, 900)
+            const body = stripResult(result.report) || result.report
+            const cut =
+              body.length > budget
+                ? `${body.slice(0, budget).trimEnd()}\n… [+${body.length - budget} chars — full report: ${path ?? `swarm_status / dashboard member '${result.member}'`}]`
+                : body
+            const index = (result as any).index ?? i + 1
+            lines.push(
+              `[${result.kind === "wake" ? "↩" : index}] ${result.member} — ${result.status.toUpperCase()} · ${OUTCOME_LABEL[result.outcome]} · ${result.role} · ${fmtDur(result.ms)} · ${result.input} in / ${result.output} out${result.retries ? ` · retried ${result.retries}×` : ""}`,
+              cut,
+              "",
+            )
+          })
+        }
+        return { text: lines.join("\n").trimEnd(), open: dedup }
+      }
+
+      async function pushNotice(wave: Wave, open: number, total: number) {
+        if (!notify) return
+        try {
+          await ctx.experimental?.push?.send({
+            id: `swarm-${key}`,
+            sessionID: wave.parentID,
+            title: "Swarm",
+            body: open ? `${open} of ${total} item(s) need attention · ${oneLine(wave.goal, 80)}` : `All ${total} member(s) done · ${oneLine(wave.goal, 80)}`,
+            attention: open > 0,
+          })
+        } catch {}
+      }
+
+      async function runTasks(goal: string, tasks: any[], parentID: string, hooks?: ToolHooksIn) {
         lastGoal = goal
-        const runId = `${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`
+        const wave = newWave("run", goal, parentID, hooks)
+        const runId = wave.id
         const runDir = join(runsDir, runId)
         await mkdir(runDir, { recursive: true }).catch(() => {})
 
@@ -1094,6 +2081,7 @@ export default Plugin.define({
           role: (ROLES as readonly string[]).includes(task?.role) ? (task.role as Role) : "research",
           prompt: String(task?.prompt ?? "").trim(),
           model: typeof task?.model === "string" && task.model.trim() ? task.model.trim() : undefined,
+          wakeMode: task?.wakeMode === "any" ? ("any" as const) : task?.wakeMode === "mentions" ? ("mentions" as const) : undefined,
         }))
 
         // One name may appear only once per wave with one role: later duplicates are merged.
@@ -1118,45 +2106,74 @@ export default Plugin.define({
         }
         runs.push(summary)
         if (runs.length > 30) runs.splice(0, runs.length - 30)
-        await saveRoster()
 
         const created: typeof unique = []
-        for (const task of unique) {
-          try {
-            await createMember(task.name, task.role, task.model)
-            created.push(task)
-          } catch (error: any) {
-            problems.push(String(error?.message ?? error))
-            const entry = summary.members.find((m) => m.name === task.name)
-            if (entry) entry.status = "failed"
-          }
+        await Promise.all(
+          unique.map(async (task) => {
+            try {
+              await createMember(task.name, task.role, task.model, task.wakeMode)
+              created.push(task)
+            } catch (error: any) {
+              problems.push(String(error?.message ?? error))
+              const entry = summary.members.find((m) => m.name === task.name)
+              if (entry) entry.status = "failed"
+            }
+          }),
+        )
+        created.sort((a, b) => a.index - b.index)
+        // Every task row lands on the board before any member starts, so teammates see the plan.
+        for (const task of created) {
+          appendRow("lead", oneLine(task.prompt, 160) || `task for ${task.name}`, { to: task.name, kind: "task" })
+          trackOf(wave, members.get(task.name)!, "task")
         }
+        wave.changed()
 
         const results = await Promise.all(
           created.map(async (task) => {
             const member = members.get(task.name)!
             const entry = summary.members.find((m) => m.name === task.name)!
-            await boardAppend("lead", oneLine(task.prompt, 160) || `task for ${member.name}`, member.name)
-            const result = await runMember(member, goal, task.prompt, parentID, () => {
-              entry.status = "working"
-              touch()
+            const result = await runMember(member, {
+              wave,
+              kind: "task",
+              label: task.prompt,
+              prompt: () => taskPrompt(member, goal, task.prompt),
+              onStart: () => {
+                entry.status = "working"
+                touch()
+              },
             })
             entry.status = result.status
             entry.ms = result.ms
+            entry.outcome = result.outcome
+            entry.retries = result.retries
             touch()
             const reportPath = join(runDir, `${String(task.index).padStart(2, "0")}-${slug(task.name)}.md`)
             await writeFile(
               reportPath,
-              `# ${task.name}\n\n- role: ${task.role}\n- agent: ${member.agentID}\n- session: ${member.sessionID ?? "-"}\n- status: ${result.status}\n- duration: ${Math.round(result.ms / 1000)}s\n\n## Task\n\n${task.prompt}\n\n## Report\n\n${result.report}\n`,
+              `# ${task.name}\n\n- role: ${task.role}\n- agent: ${member.agentID}\n- session: ${member.sessionID ?? "-"}\n- status: ${result.status}\n- outcome: ${result.outcome}\n- retries: ${result.retries}\n- duration: ${Math.round(result.ms / 1000)}s\n\n## Task\n\n${task.prompt}\n\n## Report\n\n${result.report}\n`,
               "utf8",
             ).catch(() => {})
-            return { ...result, index: task.index, role: task.role, reportPath }
+            return { ...result, index: task.index, reportPath }
           }),
         )
+        await drain(wave)
         results.sort((a, b) => a.index - b.index)
+        let peerIndex = 0
+        for (const peer of wave.peer) {
+          peerIndex += 1
+          const reportPath = join(runDir, `peer-${String(peerIndex).padStart(2, "0")}-${slug(peer.member)}.md`)
+          ;(peer as any).reportPath = reportPath
+          await writeFile(
+            reportPath,
+            `# ${peer.member} (peer turn)\n\n- woken by: ${(peer.wakers ?? []).join(", ") || "-"}\n- outcome: ${peer.outcome}\n- duration: ${Math.round(peer.ms / 1000)}s\n\n## Report\n\n${peer.report}\n`,
+            "utf8",
+          ).catch(() => {})
+        }
         summary.endedAt = new Date().toISOString()
-        touch()
+        await wave.finish()
 
+        const relativeRun = join(".swarm", key, "runs", runId)
+        const { text, open } = formatWave(wave, results, problems, relativeRun)
         await writeFile(
           join(runDir, "manifest.json"),
           JSON.stringify(
@@ -1174,54 +2191,91 @@ export default Plugin.define({
                 member: r.member,
                 role: r.role,
                 status: r.status,
+                outcome: r.outcome,
+                summary: r.summary,
+                retries: r.retries,
                 reportPath: r.reportPath,
                 inputTokens: r.input,
                 outputTokens: r.output,
                 ms: r.ms,
               })),
+              peers: wave.peer.map((r) => ({ member: r.member, wakers: r.wakers, outcome: r.outcome, summary: r.summary, ms: r.ms })),
+              open,
             },
             null,
             2,
           ),
           "utf8",
         ).catch(() => {})
-
-        const relativeRun = join(".swarm", key, "runs", runId)
-        const ok = results.filter((r) => r.status === "ok").length
-        const lines: string[] = [
-          `SWARM ${runId} — ${results.length} member(s), ${ok} ok, ${results.length - ok} failed — goal: ${goal}`,
-          `reports: ${relativeRun}/`,
-          "",
-        ]
-        for (const problem of problems) lines.push(`! ${problem}`)
-        if (problems.length) lines.push("")
-        for (const result of results) {
-          const budget = result.status === "ok" ? 3500 : 1200
-          const body =
-            result.report.length > budget
-              ? `${result.report.slice(0, budget)}\n… [truncated, full report: ${result.reportPath}]`
-              : result.report
-          lines.push(
-            `[${result.index}] ${result.role} · ${result.member} — ${result.status.toUpperCase()} (${result.input} in / ${result.output} out, ${Math.round(
-              result.ms / 1000,
-            )}s)`,
-            body,
-            "",
-          )
+        await saveRoster()
+        await pushNotice(wave, open.length, results.length)
+        const meta = waveMetadata(wave)
+        return {
+          content: text,
+          metadata: {
+            ...meta,
+            runId,
+            swarm: key,
+            directory: runDir,
+            open,
+            done: results.filter((r) => r.outcome === "done").map((r) => r.member),
+            peers: wave.peer.length,
+          },
         }
-        return { content: lines.join("\n"), metadata: { runId, swarm: key, directory: runDir } }
       }
 
-      async function send(to: string, text: string, wake: boolean, parentID: string): Promise<string> {
-        const targets = to === "@all" ? [...members.values()] : ([members.get(to)].filter(Boolean) as Member[])
+      async function send(to: string, text: string, wake: boolean, parentID: string, hooks?: ToolHooksIn) {
+        const name = to === "@all" ? "@all" : [...members.keys()].find((n) => n.toLowerCase() === to.replace(/^@/, "").toLowerCase())
+        const targets = name === "@all" ? [...members.values()] : name ? [members.get(name)!] : []
         if (targets.length === 0) {
-          return `swarm_send: no member named '${to}'. Known members: ${[...members.keys()].join(", ") || "(none)"}`
+          return { content: `swarm_send: no member named '${to}'. Known members: ${[...members.keys()].join(", ") || "(none)"}`, metadata: {} }
         }
-        await boardAppend("lead", text, to === "@all" ? "@all" : to)
-        if (!wake) return `swarm_send: posted to ${to} (not woken).`
+        // A member parked in swarm_wait gets the message in its current turn instead of a second turn.
+        const parked = new Set(targets.filter((m) => m.waiting).map((m) => m.name))
+        const mentions = findMentions(text, members.keys())
+        const { written } = appendRow("lead", text, { to: name === "@all" ? "@all" : name, mentions: [name!, ...mentions], kind: "message" })
+        await written
+        if (!wake) return { content: `swarm_send: posted to ${name} (not woken).`, metadata: { swarm: key } }
         const goal = lastGoal || "Continue the swarm's goal."
-        const replies = await Promise.all(targets.map((member) => runMember(member, goal, text, parentID)))
-        return replies.map((r) => `[${r.member}] ${r.status.toUpperCase()} (${Math.round(r.ms / 1000)}s)\n${r.report}`).join("\n\n")
+        const wave = newWave("send", goal, parentID, hooks)
+        const replies = await Promise.all(
+          targets.map(async (member) => {
+            const lock = memberLocks.get(member.name)
+            if (parked.has(member.name) && lock) {
+              trackOf(wave, member, "message").state = "working"
+              const current = (await lock.catch(() => undefined)) as MemberResult | undefined
+              const result: MemberResult = current
+                ? { ...current, kind: "message", delivered: "in-turn" }
+                : {
+                    member: member.name,
+                    role: member.role,
+                    kind: "message",
+                    status: member.status === "failed" ? "failed" : "ok",
+                    outcome: member.outcome ?? "unmarked",
+                    summary: member.summary ?? "",
+                    report: member.lastReport ?? "",
+                    retries: 0,
+                    ms: 0,
+                    input: 0,
+                    output: 0,
+                    delivered: "in-turn",
+                  }
+              const track = wave.track.get(member.name)
+              if (track) {
+                track.state = trackStateOf(result.outcome)
+                track.summary = result.summary
+              }
+              return result
+            }
+            return runMember(member, { wave, kind: "message", label: text, prompt: () => taskPrompt(member, goal, text) })
+          }),
+        )
+        await drain(wave)
+        await wave.finish()
+        const { text: content, open } = formatWave(wave, replies, [])
+        // Keep the familiar "[name] OK" headline for each reply.
+        const heads = replies.map((r) => `[${r.member}] ${r.status.toUpperCase()} · ${OUTCOME_LABEL[r.outcome]} (${fmtDur(r.ms)})`).join("\n")
+        return { content: `${heads}\n\n${content}`, metadata: { ...waveMetadata(wave), swarm: key, open } }
       }
 
       async function kill(names: string[]): Promise<string> {
@@ -1231,6 +2285,8 @@ export default Plugin.define({
         for (const name of targets) {
           const member = members.get(name)
           if (!member) continue
+          member.parked?.done()
+          wakeQueued.delete(name)
           if (member.sessionID) {
             if (member.status === "working") {
               await ctx.session.interrupt({ sessionID: member.sessionID, resume: false } as any).catch(() => {})
@@ -1249,10 +2305,28 @@ export default Plugin.define({
         for (const name of targets) if (!members.has(name) && !killed.includes(name)) skipped.push(name)
         await saveRoster()
         if (killed.length) {
-          await boardAppend("lead", `retired: ${killed.join(", ")}`)
+          await boardAppend("lead", `retired: ${killed.join(", ")}`, { kind: "system" })
           return `killed: ${killed.join(", ")}${skipped.length ? ` · unknown: ${skipped.join(", ")}` : ""}`
         }
         return `swarm_kill: no matching members.${skipped.length ? ` Unknown: ${skipped.join(", ")}` : ""}`
+      }
+
+      function status(): string {
+        if (members.size === 0) return "Swarm roster is empty. Use swarm_run with names you choose to grow it."
+        const lines = [...members.values()].map((m) => {
+          const state = `${m.status}${m.status === "working" ? (m.waiting ? ` (waiting for ${m.waitingFor ?? "a mention"})` : m.activity ? ` (${oneLine(m.activity.text, 60)})` : "") : ""}`
+          const last = m.outcome && m.status !== "working" ? ` · last=${OUTCOME_LABEL[m.outcome]}${m.summary ? `: ${oneLine(m.summary, 70)}` : ""}` : ""
+          return `${memberGlyph(m)} ${m.name} · ${m.role}${m.model ? ` · ${m.model}` : ""} · runs=${m.runs} · ${state} · wake=${m.wakeMode} · unread=${unreadFor(m).length}${last} · session=${
+            m.sessionID ? m.sessionID.slice(0, 12) : "-"
+          }`
+        })
+        const attention = attentionList()
+        const out = [`SWARM (${members.size} members, board head #${boardSeq})`, ...lines]
+        if (attention.length) {
+          out.push("", `NEEDS ATTENTION (${attention.length}):`)
+          for (const item of attention) out.push(`  ! ${item.kind} · ${item.member}: ${oneLine(item.text, 120)}`)
+        }
+        return out.join("\n")
       }
 
       await loadRoster()
@@ -1267,18 +2341,12 @@ export default Plugin.define({
         runTasks,
         send,
         dashboard,
-        status() {
-          if (members.size === 0) return "Swarm roster is empty. Use swarm_run with names you choose to grow it."
-          const lines = [...members.values()].map(
-            (m) =>
-              `${m.name} · ${m.role}${m.model ? ` · ${m.model}` : ""} · runs=${m.runs} · ${m.status}${
-                m.status === "working" && m.activity ? ` (${oneLine(m.activity.text, 60)})` : ""
-              } · session=${m.sessionID ? m.sessionID.slice(0, 12) : "-"}`,
-          )
-          return [`SWARM (${members.size} members, board head #${boardSeq})`, ...lines].join("\n")
-        },
+        status,
         kill,
-        post: (agent, text) => boardAppend(agent, text),
+        post,
+        read,
+        wait,
+        ask,
         board: (since, limitRows) => boardRead(since, limitRows),
         head: () => boardSeq,
         memberBySession(sessionID: string) {
@@ -1314,10 +2382,6 @@ export default Plugin.define({
         })
       creating.set(key, promise)
       return promise
-    }
-
-    function ownedSwarm(context: any): Swarm | undefined {
-      return sessionOwner.get(context?.sessionID) ?? agentOwner.get(context?.agent)?.swarm
     }
 
     async function migrateLegacy() {
@@ -1372,13 +2436,21 @@ export default Plugin.define({
       }
     } catch {}
 
-    // Live activity: watch member sessions for tool and shell calls so the
-    // dashboard can show what each member is doing right now.
+
+    // Live activity: watch member sessions for tool and shell calls so the TUI progress
+    // lines and the dashboard show what each member is doing, and stuck detection works.
     const events = new AbortController()
     void (async () => {
       try {
         const stream = ctx.event.subscribe({
-          types: ["session.tool.input.started", "session.shell.started", "session.text.started", "session.reasoning.started"] as any,
+          types: [
+            "session.tool.input.started",
+            "session.shell.started",
+            "session.text.started",
+            "session.reasoning.started",
+            "session.step.started",
+            "session.tool.success",
+          ] as any,
           signal: events.signal,
         })
         for await (const event of stream as AsyncIterable<any>) {
@@ -1388,6 +2460,7 @@ export default Plugin.define({
           if (!swarm) continue
           const member = swarm.memberBySession(sessionID)
           if (!member || member.status !== "working") continue
+          member.lastProgressAt = Date.now()
           let text = ""
           if (event.type === "session.tool.input.started") text = `tool · ${String(event.data.name ?? "tool")}`
           else if (event.type === "session.shell.started") text = `$ ${oneLine(String(event.data?.shell?.command ?? ""), 120)}`
@@ -1395,10 +2468,11 @@ export default Plugin.define({
           else if (event.type === "session.reasoning.started") text = "thinking"
           if (!text) continue
           member.activity = { text, time: new Date().toISOString() }
-          swarm.touch()
+          if (member.wave) member.wave.changed()
+          else swarm.touch()
         }
       } catch {
-        // Event stream unavailable or closed: the dashboard simply shows no live activity.
+        // Event stream unavailable or closed: no live activity, stuck detection uses turn start.
       }
     })()
 
@@ -1406,7 +2480,7 @@ export default Plugin.define({
       editor.update("swarm" as any, (agent) => {
         agent.name = "Swarm" as any
         agent.description =
-          "Lead orchestrator that builds its own persistent, named team of specialists and coordinates them through a shared board. Each session has its own swarm. Cannot edit files or run commands itself."
+          "Lead orchestrator that builds its own persistent, named team of specialists who coordinate with each other through a shared board, and keeps going until the goal is verified done. Each session has its own swarm. Cannot edit files or run commands itself."
         agent.mode = "primary"
         agent.system = LEAD_SYSTEM
         agent.permissions = [
@@ -1439,11 +2513,38 @@ export default Plugin.define({
       return { swarm, port, url, opened }
     }
 
+    /** Only the lead's own tool call is a "lead" for the TUI hooks. */
+    function hooksOf(context: any): ToolHooksIn {
+      const hooks: ToolHooksIn = {}
+      if (typeof context?.progress === "function") hooks.progress = (update) => context.progress(update)
+      // Reading `signal` opts the call into a cooperative stop: on the user's stop we interrupt the
+      // wave's members and still return a summary of what finished.
+      const signal = context?.signal
+      if (signal && typeof signal.addEventListener === "function") hooks.signal = signal
+      return hooks
+    }
+
+    /** The calling member, when a member (not the lead) calls a tool. */
+    function callerOf(context: any): { swarm: Swarm; member?: Member } | undefined {
+      const owner = agentOwner.get(context?.agent)
+      if (owner) return { swarm: owner.swarm, member: owner.swarm.members.get(owner.name) }
+      const swarm = sessionOwner.get(context?.sessionID)
+      if (swarm) return { swarm, member: swarm.memberBySession(context?.sessionID) }
+      const own = swarms.get(safeKey(context?.sessionID))
+      return own ? { swarm: own } : undefined
+    }
+
+    const seconds = (value: any, fallback: number) => {
+      const n = Number(value)
+      const ms = Number.isFinite(n) && n > 0 ? n * 1000 : fallback
+      return Math.min(ms, timeoutMs)
+    }
+
     await ctx.tool.transform((editor) => {
       editor.add({
         name: "swarm_run",
         description:
-          "Spawn or wake named swarm members in parallel and give each a task. A new name creates a new persistent member (agent + conversation); an existing name wakes that same member with its history. No roster limit. This session's swarm only. Returns compact reports and writes full reports under .swarm/<session>/runs/.",
+          "Spawn or wake named swarm members in parallel and give each a task. A new name creates a new persistent member (agent + conversation); an existing name wakes that same member with its history. Members coordinate with each other on the board while they work. Every member must end with RESULT: DONE/BLOCKED/FAILED; members that end without DONE are continued once automatically. Returns a compact wave summary with what is done and what is still OPEN; full reports are under .swarm/<session>/runs/.",
         options: { codemode: false },
         input: {
           type: "object",
@@ -1462,12 +2563,16 @@ export default Plugin.define({
                   role: { type: "string", enum: [...ROLES] },
                   prompt: {
                     type: "string",
-                    description:
-                      "Self-contained instructions: goal, files/paths, constraints, expected output, verification.",
+                    description: "Self-contained instructions: goal, files/paths, constraints, expected output, acceptance check.",
                   },
                   model: {
                     type: "string",
                     description: "Optional model override as provider/model or provider/model#variant.",
+                  },
+                  wakeMode: {
+                    type: "string",
+                    enum: ["mentions", "any"],
+                    description: "What wakes this member between tasks: posts that @mention it (default) or any member post.",
                   },
                 },
                 required: ["name", "role", "prompt"],
@@ -1483,14 +2588,14 @@ export default Plugin.define({
           const tasks = Array.isArray(input?.tasks) ? input.tasks : []
           if (tasks.length === 0) return { content: "swarm_run: no tasks provided." }
           const swarm = await getSwarm(context.sessionID)
-          return swarm.runTasks(goal, tasks, context.sessionID)
+          return swarm.runTasks(goal, tasks, context.sessionID, hooksOf(context))
         },
       } as any)
 
       editor.add({
         name: "swarm_send",
         description:
-          "Post a message to this session's swarm board and optionally wake the target member(s) so they act on it. Use to:'@all' to reach the whole hive.",
+          "Post a message to this session's swarm board and optionally wake the target member(s) so they act on it. Use to:'@all' to reach the whole hive. A member parked in swarm_wait receives it in its current turn.",
         options: { codemode: false },
         input: {
           type: "object",
@@ -1507,63 +2612,142 @@ export default Plugin.define({
           const text = String(input?.text ?? "").trim()
           if (!to || !text) return { content: "swarm_send: 'to' and 'text' are required." }
           const swarm = await getSwarm(context.sessionID)
-          const content = await swarm.send(to, text, input?.wake !== false, context.sessionID)
-          return { content }
+          return swarm.send(to, text, input?.wake !== false, context.sessionID, hooksOf(context))
         },
       } as any)
 
       editor.add({
         name: "swarm_board",
-        description: "Read this session's swarm message board.",
+        description: "Read this session's swarm message board (history). Long posts are shortened unless full is true.",
         options: { codemode: false },
         input: {
           type: "object",
           properties: {
             since: { type: "number", description: "Only rows with seq greater than this." },
             limit: { type: "number", description: "Maximum rows to return (default 40, last rows)." },
+            full: { type: "boolean", description: "Return full post texts (default false: long posts are cut at 600 chars)." },
           },
           additionalProperties: false,
         },
         execute: async (input: any, context: any) => {
-          const swarm = ownedSwarm(context) ?? (await getSwarm(context.sessionID))
+          const swarm = callerOf(context)?.swarm ?? (await getSwarm(context.sessionID))
           const rows = await swarm.board(Number(input?.since) || 0, Number(input?.limit) || 40)
-          if (rows.length === 0) return { content: "(board is empty)" }
+          if (rows.length === 0) return { content: "(board is empty)", metadata: { head: swarm.head(), title: "board · empty" } }
+          const max = input?.full === true ? Infinity : 600
+          const clock = (iso: string) => {
+            const d = new Date(iso)
+            return Number.isNaN(d.getTime()) ? iso : d.toTimeString().slice(0, 8)
+          }
           return {
-            content: rows.map((row) => `#${row.seq} ${row.agent}${row.to ? ` → ${row.to}` : ""} · ${row.time}\n${row.text}`).join("\n\n"),
-            metadata: { head: swarm.head() },
+            content: rows
+              .map((row) => {
+                const text = row.text.length > max ? `${row.text.slice(0, max)}… [+${row.text.length - max} chars: swarm_board since=${row.seq - 1} limit=1 full=true]` : row.text
+                return `#${row.seq} ${row.agent}${row.to ? ` → ${row.to}` : ""} · ${clock(row.time)}\n${text}`
+              })
+              .join("\n\n"),
+            metadata: { head: swarm.head(), title: `board · #${rows[0].seq}–#${rows.at(-1)!.seq}` },
           }
         },
       } as any)
 
       editor.add({
         name: "swarm_post",
-        description: "Post a plain message to this session's swarm board as the calling member.",
+        description:
+          "Post to this session's swarm board as yourself. @name (at the start of a word) or @all notifies those members and wakes them if idle; use 'to' to address one member explicitly. Use it to claim work, share findings, answer or hand off.",
         options: { codemode: false },
         input: {
           type: "object",
-          properties: { text: { type: "string" } },
+          properties: {
+            text: { type: "string", description: "The post. @mentions at word start address teammates." },
+            to: { type: "string", description: "Optional member name (or '@all') to address explicitly." },
+          },
           required: ["text"],
           additionalProperties: false,
         },
         execute: async (input: any, context: any) => {
           const text = String(input?.text ?? "").trim()
           if (!text) return { content: "swarm_post: 'text' is required." }
-          const swarm = ownedSwarm(context) ?? swarms.get(safeKey(context?.sessionID))
-          if (!swarm) return { content: "swarm_post: this agent is not part of a swarm." }
-          const agent = agentOwner.get(context.agent)?.name ?? swarm.memberBySession(context?.sessionID)?.name ?? "lead"
-          const seq = await swarm.post(agent, text)
-          return { content: `posted as ${agent} (#${seq})` }
+          const caller = callerOf(context)
+          if (!caller) return { content: "swarm_post: this agent is not part of a swarm." }
+          const agent = caller.member?.name ?? "lead"
+          const { seq, notes } = await caller.swarm.post(agent, text, typeof input?.to === "string" ? input.to : undefined)
+          return { content: `posted as ${agent} (#${seq})${notes.length ? ` · ${notes.join(" · ")}` : ""}`, metadata: { seq, title: `posted #${seq}` } }
+        },
+      } as any)
+
+      editor.add({
+        name: "swarm_read",
+        description: "Members only: show board posts you have not read yet (★ = addressed to you) and mark them read.",
+        options: { codemode: false },
+        input: {
+          type: "object",
+          properties: { limit: { type: "number", description: "Maximum posts to show (default 30, newest)." } },
+          additionalProperties: false,
+        },
+        execute: async (input: any, context: any) => {
+          const caller = callerOf(context)
+          if (!caller?.member) return { content: "swarm_read: only swarm members have a read cursor; the lead uses swarm_board." }
+          return { content: await caller.swarm.read(caller.member, Number(input?.limit) || 30), metadata: { head: caller.swarm.head() } }
+        },
+      } as any)
+
+      editor.add({
+        name: "swarm_wait",
+        description:
+          "Members only: park until a new board post mentions you (or @all; any post if your wake mode is 'any'), optionally only from one member, or until the timeout. Returns your unread posts. Use it when you need a teammate to finish or answer before you can continue.",
+        options: { codemode: false },
+        input: {
+          type: "object",
+          properties: {
+            timeout: { type: "number", description: `Seconds to wait (default ${Math.round(waitDefaultMs / 1000)}).` },
+            from: { type: "string", description: "Only wake for a post from this member." },
+          },
+          additionalProperties: false,
+        },
+        execute: async (input: any, context: any) => {
+          const caller = callerOf(context)
+          if (!caller?.member) return { content: "swarm_wait: only swarm members can wait on the board." }
+          const from = typeof input?.from === "string" && input.from.trim() ? input.from.trim() : undefined
+          const content = await caller.swarm.wait(caller.member, seconds(input?.timeout, waitDefaultMs), from, hooksOf(context).signal)
+          return { content, metadata: { head: caller.swarm.head() } }
+        },
+      } as any)
+
+      editor.add({
+        name: "swarm_ask",
+        description:
+          "Members only: ask one teammate a question and wait for its answer. Posts '@name question' on the board, wakes the teammate if it is idle and returns its reply (or a timeout notice).",
+        options: { codemode: false },
+        input: {
+          type: "object",
+          properties: {
+            to: { type: "string", description: "The teammate's name." },
+            question: { type: "string", description: "A concrete, self-contained question." },
+            timeout: { type: "number", description: `Seconds to wait for the answer (default ${Math.round(askDefaultMs / 1000)}).` },
+          },
+          required: ["to", "question"],
+          additionalProperties: false,
+        },
+        execute: async (input: any, context: any) => {
+          const caller = callerOf(context)
+          if (!caller?.member) return { content: "swarm_ask: only swarm members can ask teammates; the lead uses swarm_send." }
+          const to = String(input?.to ?? "").trim()
+          const question = String(input?.question ?? "").trim()
+          if (!to || !question) return { content: "swarm_ask: 'to' and 'question' are required." }
+          if (typeof context?.progress === "function") void Promise.resolve(context.progress({ title: `asking @${to.replace(/^@/, "")}…` })).catch(() => {})
+          const content = await caller.swarm.ask(caller.member, to, question, seconds(input?.timeout, askDefaultMs), hooksOf(context).signal)
+          return { content, metadata: { head: caller.swarm.head(), title: `asked @${to.replace(/^@/, "")}` } }
         },
       } as any)
 
       editor.add({
         name: "swarm_status",
-        description: "Show this session's swarm roster, each member's role, runs and status, plus the board head.",
+        description: "Show this session's swarm roster (role, runs, state, wake mode, unread, last result) and anything that needs attention: stuck, failed, blocked or unverified members.",
         options: { codemode: false },
         input: { type: "object", properties: {}, additionalProperties: false },
         execute: async (_input: any, context: any) => {
-          const swarm = ownedSwarm(context) ?? (await getSwarm(context.sessionID))
-          return { content: swarm.status(), metadata: { head: swarm.head(), swarm: swarm.key } }
+          const swarm = callerOf(context)?.swarm ?? (await getSwarm(context.sessionID))
+          return { content: swarm.status(), metadata: { head: swarm.head(), swarm: swarm.key, title: `swarm · ${swarm.members.size} member(s)` } }
         },
       } as any)
 
@@ -1577,7 +2761,7 @@ export default Plugin.define({
           const { swarm, port, url, opened } = await openUi(context.sessionID)
           return {
             content: opened ? `Swarm UI opened in Chrome → ${url}` : `Swarm UI is live → ${url} (open it manually)`,
-            metadata: { url, port, opened, swarm: swarm.key },
+            metadata: { url, port, opened, swarm: swarm.key, title: `dashboard → ${url}` },
           }
         },
       } as any)
@@ -1585,12 +2769,12 @@ export default Plugin.define({
       editor.add({
         name: "swarm_view",
         description:
-          "Render this session's live swarm dashboard: members, their roles/runs/state/last activity, and the latest board messages. Output its content verbatim.",
+          "Render this session's live swarm dashboard as text: members with state, unread and last result, what needs attention, and the latest board messages. Output its content verbatim.",
         options: { codemode: false },
         input: { type: "object", properties: {}, additionalProperties: false },
         execute: async (_input: any, context: any) => {
           const swarm = await getSwarm(context.sessionID)
-          return { content: await swarm.dashboard() }
+          return { content: await swarm.dashboard(), metadata: { title: `swarm · ${swarm.members.size} member(s)` } }
         },
       } as any)
 

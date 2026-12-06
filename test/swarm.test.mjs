@@ -133,7 +133,8 @@ test("duplicate names in one wave are merged into one turn", async () => {
 
 test("a timed-out turn fails once and is not silently restarted", async () => {
   const dir = await tempDir()
-  const { tools, log, cleanup } = await boot(dir, { options: { timeoutMs: 80 }, behaviour: () => ({ hang: true }) })
+  // retries: 0 isolates the timeout path from the (default) one continue-nudge.
+  const { tools, log, cleanup } = await boot(dir, { options: { timeoutMs: 80, retries: 0 }, behaviour: () => ({ hang: true }) })
   const out = await call(tools, "swarm_run", { goal: "g", tasks: [{ name: "slow", role: "code", prompt: "hang" }] }, LEAD)
   assert.match(out.content, /slow — FAILED/)
   assert.match(out.content, /timed out/)
@@ -312,4 +313,391 @@ test("dashboard design default comes from plugin options", async () => {
   const page = await get(port, "/")
   assert.equal(page.body, (await get(port, "/?ui=editorial-terminal")).body)
   await cleanup()
+})
+
+// ---------------------------------------------------------------------------
+// Coordination, completion and TUI feedback
+// ---------------------------------------------------------------------------
+
+/** Member name from a mock session's agent id ("swarm-<name>-<hash>"). */
+function who(session) {
+  return /^swarm-(.+)-[a-z0-9]+$/.exec(session.agent)?.[1]
+}
+
+const promptsFor = (log, name) => log.prompts.filter((p) => p.agent.startsWith(`swarm-${name}-`))
+
+test("a timed-out turn is continued once on the same session, then reported", async () => {
+  const dir = await tempDir()
+  const { tools, log, cleanup } = await boot(dir, { options: { timeoutMs: 80 }, behaviour: () => ({ hang: true }) })
+  const out = await call(tools, "swarm_run", { goal: "g", tasks: [{ name: "slow", role: "code", prompt: "hang" }] }, LEAD)
+  assert.match(out.content, /slow — FAILED/)
+  assert.match(out.content, /retried 1×/)
+  assert.equal(log.prompts.length, 2)
+  assert.equal(log.created.length, 1, "no fresh session for a timeout")
+  assert.equal(log.prompts[0].sessionID, log.prompts[1].sessionID)
+  assert.match(log.prompts[1].text, /stopped with an error: timed out/)
+  assert.equal(log.interrupted.length, 2)
+  assert.match(out.content, /OPEN — 1 item/)
+  await cleanup()
+})
+
+test("missing RESULT marker gets exactly one continue-nudge", async () => {
+  const dir = await tempDir()
+  const { tools, log, cleanup } = await boot(dir, {
+    behaviour: (_sid, text, session) => {
+      if (who(session) === "fixer") {
+        return text.includes("without the required result line") ? { reply: "finished it\nRESULT: DONE — patched parser" } : { reply: "I looked around." }
+      }
+      return { reply: "still just talking" } // never marks
+    },
+  })
+  const out = await call(
+    tools,
+    "swarm_run",
+    {
+      goal: "g",
+      tasks: [
+        { name: "fixer", role: "code", prompt: "fix" },
+        { name: "chatty", role: "research", prompt: "look" },
+      ],
+    },
+    LEAD,
+  )
+  assert.equal(promptsFor(log, "fixer").length, 2)
+  assert.equal(promptsFor(log, "chatty").length, 2, "bounded: one retry only")
+  assert.match(out.content, /✓ fixer .*DONE\s+patched parser\s+↻1/)
+  assert.match(out.content, /\? chatty .*NO RESULT/)
+  assert.match(out.content, /OPEN — 1 item\(s\)[\s\S]*chatty NO RESULT/)
+  assert.doesNotMatch(out.content, /ALL DONE/)
+  assert.deepEqual(out.metadata.done, ["fixer"])
+  assert.equal(out.metadata.open[0].member, "chatty")
+  await cleanup()
+})
+
+test("BLOCKED is nudged once, then surfaced as open + attention", async () => {
+  const dir = await tempDir()
+  const { tools, log, cleanup } = await boot(dir, { behaviour: () => ({ reply: "cannot continue\nRESULT: BLOCKED — need the staging API key" }) })
+  const out = await call(tools, "swarm_run", { goal: "deploy", tasks: [{ name: "mason", role: "code", prompt: "deploy it" }] }, LEAD)
+  assert.equal(log.prompts.length, 2)
+  assert.match(log.prompts[1].text, /You reported BLOCKED: need the staging API key/)
+  assert.match(out.content, /◐ mason .*BLOCKED\s+need the staging API key/)
+  assert.match(out.content, /mason BLOCKED: need the staging API key → unblock it/)
+  assert.match(out.content, /NEXT: resolve every open item/)
+  const status = await call(tools, "swarm_status", {}, LEAD)
+  assert.match(status.content, /NEEDS ATTENTION \(1\):\n {2}! blocked · mason: need the staging API key/)
+  await cleanup()
+})
+
+test("member → member: an @mention wakes an idle peer, never the sender", async () => {
+  const dir = await tempDir()
+  const notes = []
+  const env = await boot(dir, {
+    behaviour: (sid, text, session) => {
+      const name = who(session)
+      if (name === "scout" && text.includes("MESSAGE FROM LEAD: map it")) {
+        return {
+          during: async (me) => {
+            notes.push((await call(env.tools, "swarm_post", { text: "@vera please double-check src/a.ts:10 @scout (self)" }, me)).content)
+          },
+          reply: "mapped\nRESULT: DONE — mapped a.ts",
+        }
+      }
+      if (name === "vera" && text.includes("YOU WERE WOKEN")) return { reply: "@scout a.ts:10 is fine\nRESULT: DONE — checked a.ts:10" }
+      return {}
+    },
+  })
+  const { tools, log } = env
+  await call(tools, "swarm_run", { goal: "g", tasks: [{ name: "vera", role: "review", prompt: "warm up" }] }, LEAD)
+  const out = await call(tools, "swarm_run", { goal: "g", tasks: [{ name: "scout", role: "research", prompt: "map it" }] }, LEAD)
+
+  assert.match(notes[0], /posted as scout \(#\d+\) · @vera woken/)
+  assert.doesNotMatch(notes[0], /@scout/, "the sender is never woken")
+  const veraPrompts = promptsFor(log, "vera")
+  assert.equal(veraPrompts.length, 2)
+  assert.match(veraPrompts[1].text, /YOU WERE WOKEN BY THE SWARM BOARD/)
+  assert.match(veraPrompts[1].text, /#\d+ scout → @vera: @vera please double-check src\/a.ts:10/)
+  assert.equal(promptsFor(log, "scout").length, 1, "scout not woken by its own mention")
+  assert.match(out.content, /peer turns[\s\S]*↩ vera .*DONE .*← @scout/)
+
+  const board = JSON.parse(await readFile(join(dir, ".swarm", "lead_1", "members.json"), "utf8"))
+  assert.equal(board.members.vera.wakeMode, "mentions")
+  const rows = (await readFile(join(dir, ".swarm", "lead_1", "board.jsonl"), "utf8")).trim().split("\n").map((l) => JSON.parse(l))
+  const post = rows.find((r) => r.kind === "post")
+  assert.deepEqual(post.mentions, ["vera"], "a self-mention addresses nobody")
+  assert.equal(post.to, "vera")
+  const reply = rows.find((r) => r.agent === "vera" && r.kind === "report" && r.mentions?.includes("scout"))
+  assert.ok(reply, "vera's reply is addressed back to scout")
+  assert.match(reply.text, /^reply: @scout a.ts:10 is fine/)
+  await env.cleanup()
+})
+
+test("swarm_wait: parks until a mention arrives, and times out cleanly", async () => {
+  const dir = await tempDir()
+  const seen = {}
+  const env = await boot(dir, {
+    behaviour: (_sid, _text, session) => {
+      const name = who(session)
+      if (name === "mason") {
+        return {
+          during: async (me) => {
+            seen.timeout = (await call(env.tools, "swarm_wait", { timeout: 0.05, from: "nobody" }, me)).content
+            seen.bad = seen.timeout
+            seen.timeout = (await call(env.tools, "swarm_wait", { timeout: 0.05, from: "lead" }, me)).content
+            seen.wait = (await call(env.tools, "swarm_wait", { timeout: 5 }, me)).content
+          },
+        }
+      }
+      if (name === "scout") {
+        return {
+          delay: 20,
+          during: async (me) => {
+            await sleep(120)
+            seen.status = (await call(env.tools, "swarm_status", {}, LEAD)).content
+            seen.post = (await call(env.tools, "swarm_post", { text: "@Mason the API is ready in api.ts" }, me)).content
+          },
+        }
+      }
+      return {}
+    },
+  })
+  const { tools, log } = env
+  const t0 = Date.now()
+  const out = await call(
+    tools,
+    "swarm_run",
+    {
+      goal: "g",
+      tasks: [
+        { name: "mason", role: "code", prompt: "build after scout" },
+        { name: "scout", role: "research", prompt: "find the api" },
+      ],
+    },
+    LEAD,
+  )
+  assert.ok(Date.now() - t0 < 3000, "the wait ended on the mention, not the 5s timeout")
+  assert.match(seen.bad, /no member named 'nobody'/)
+  assert.match(seen.timeout, /nothing for you after 0s/)
+  assert.match(seen.status, /mason · code · runs=0 · working \(waiting for a mention\)/)
+  assert.match(seen.post, /@mason delivered \(it was waiting\)/, "mention matching is case-insensitive")
+  assert.match(seen.wait, /★ #\d+ scout → @mason: @Mason the API is ready/)
+  assert.equal(promptsFor(log, "mason").length, 1, "delivered in-turn: no extra wake turn")
+  assert.match(out.content, /2 ok, 0 failed · 0 open/)
+  await env.cleanup()
+})
+
+test("swarm_ask gets a peer's answer even with one concurrency slot (slot hand-off)", async () => {
+  const dir = await tempDir()
+  let answer
+  const env = await boot(dir, {
+    options: { concurrency: 1 },
+    behaviour: (_sid, text, session) => {
+      const name = who(session)
+      if (name === "mason" && text.includes("MESSAGE FROM LEAD: wire it")) {
+        return {
+          during: async (me) => {
+            answer = (await call(env.tools, "swarm_ask", { to: "atlas", question: "which port does the server use?", timeout: 5 }, me)).content
+          },
+        }
+      }
+      if (name === "atlas" && text.includes("YOU WERE WOKEN")) return { reply: "Port 8080, see server.ts:12\nRESULT: DONE — answered mason" }
+      return {}
+    },
+  })
+  await call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "atlas", role: "research", prompt: "learn the server" }] }, LEAD)
+  const out = await call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "mason", role: "code", prompt: "wire it" }] }, LEAD)
+  assert.match(answer, /^#\d+ atlas answered:\nreply: Port 8080, see server.ts:12/)
+  assert.match(out.content, /↩ atlas/)
+  assert.equal(env.log.overlap, 0)
+  const self = await call(env.tools, "swarm_ask", { to: "atlas", question: "x" }, LEAD)
+  assert.match(self.content, /only swarm members/)
+  await env.cleanup()
+})
+
+test("no ping-pong: auto-wakes are capped per member per wave", async () => {
+  const dir = await tempDir()
+  const env = await boot(dir, {
+    options: { maxWakesPerMember: 2, maxAutoWakes: 10 },
+    behaviour: (_sid, _text, session) => {
+      const name = who(session)
+      const other = name === "ping" ? "pong" : "ping"
+      return {
+        during: async (me) => {
+          await call(env.tools, "swarm_post", { text: `@${other} your turn` }, me)
+        },
+      }
+    },
+  })
+  await call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "pong", role: "research", prompt: "warm up" }] }, LEAD)
+  const before = env.log.prompts.length
+  const out = await call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "ping", role: "research", prompt: "start" }] }, LEAD)
+  const turns = env.log.prompts.length - before
+  // ping task + 2 wakes each for pong and ping at most.
+  assert.ok(turns <= 5, `too many turns: ${turns}`)
+  assert.equal(promptsFor(env.log, "pong").length - 1, 2, "pong woken exactly up to the cap")
+  assert.match(out.content, /auto-wake cap reached — unread mentions left for/)
+  assert.equal(env.log.overlap, 0)
+  await env.cleanup()
+})
+
+test("unread cursor: swarm_read shows only new posts and advances", async () => {
+  const dir = await tempDir()
+  const { tools, agents, log, cleanup } = await boot(dir)
+  await call(
+    tools,
+    "swarm_run",
+    {
+      goal: "g",
+      tasks: [
+        { name: "scout", role: "research", prompt: "x" },
+        { name: "mason", role: "code", prompt: "y" },
+      ],
+    },
+    LEAD,
+  )
+  const agentOf = (name) => [...agents.keys()].find((id) => id.startsWith(`swarm-${name}`))
+  const scout = { sessionID: log.created[0], agent: agentOf("scout") }
+  const ui = await call(tools, "swarm_ui", {}, LEAD)
+
+  // Scout saw the board at its turn start; only rows after that are unread.
+  const first = await call(tools, "swarm_read", {}, scout)
+  assert.match(first.content, /unread post\(s\)/)
+  assert.match((await call(tools, "swarm_read", {}, scout)).content, /no unread posts/)
+
+  await call(tools, "swarm_post", { text: "general note" }, LEAD)
+  await call(tools, "swarm_post", { text: "@scout look at b.ts" }, LEAD)
+  const state = JSON.parse((await get(ui.metadata.port, "/api/state")).body)
+  const s = state.members.find((m) => m.name === "scout")
+  assert.equal(s.unread, 2)
+  assert.equal(s.wakeMode, "mentions")
+  assert.equal(s.waiting, false)
+  assert.equal(s.outcome, "done")
+  assert.ok(Array.isArray(state.attention))
+  assert.deepEqual(state.board.at(-1).mentions, ["scout"])
+
+  const second = await call(tools, "swarm_read", {}, scout)
+  assert.match(second.content, /^2 unread post\(s\)/)
+  assert.match(second.content, /\n {2}#\d+ lead: general note/)
+  assert.match(second.content, /\n★ #\d+ lead → @scout: @scout look at b.ts/)
+  assert.match((await call(tools, "swarm_read", {}, scout)).content, /no unread posts/)
+  const roster = JSON.parse(await readFile(join(dir, ".swarm", "lead_1", "members.json"), "utf8"))
+  assert.equal(roster.members.scout.lastReadSeq, state.head)
+  assert.match((await call(tools, "swarm_read", {}, LEAD)).content, /only swarm members/)
+  await cleanup()
+})
+
+test("stuck members are detected and surfaced", async () => {
+  const dir = await tempDir()
+  const { tools, cleanup } = await boot(dir, {
+    options: { stuckMinutes: 0.001, timeoutMs: 500, retries: 0 },
+    behaviour: () => ({ hang: true }),
+  })
+  const ui = await call(tools, "swarm_ui", {}, LEAD)
+  const updates = []
+  const run = call(tools, "swarm_run", { goal: "g", tasks: [{ name: "frozen", role: "code", prompt: "hang" }] }, { ...LEAD, progress: async (m) => updates.push(m) })
+  await sleep(250)
+  const status = await call(tools, "swarm_status", {}, LEAD)
+  assert.match(status.content, /⚠ frozen · code/)
+  assert.match(status.content, /! stuck · frozen: no progress for/)
+  const state = JSON.parse((await get(ui.metadata.port, "/api/state")).body)
+  assert.equal(state.attention[0].kind, "stuck")
+  assert.equal(state.members[0].stuck, true)
+  const out = await run
+  assert.ok(updates.some((u) => /1 stuck/.test(u.title) && /⚠ frozen/.test(u.output)), "progress shows the stuck member")
+  assert.match(out.content, /frozen — FAILED/)
+  await cleanup()
+})
+
+test("lead output stays compact: long reports are truncated with a pointer", async () => {
+  const dir = await tempDir()
+  const long = `${"line of findings ".repeat(1500)}\nRESULT: DONE — wrote the big report`
+  const { tools, cleanup } = await boot(dir, { options: { reportChars: 500 }, behaviour: () => ({ reply: long }) })
+  const out = await call(
+    tools,
+    "swarm_run",
+    {
+      goal: "g",
+      tasks: [
+        { name: "a", role: "research", prompt: "x" },
+        { name: "b", role: "research", prompt: "y" },
+      ],
+    },
+    LEAD,
+  )
+  assert.ok(out.content.length < 3000, `output too long: ${out.content.length}`)
+  assert.match(out.content, /… \[\+\d+ chars — full report: .*01-a\.md\]/)
+  const file = await readFile(join(out.metadata.directory, "01-a.md"), "utf8")
+  assert.ok(file.includes(long), "the full report is on disk")
+  const board = await call(tools, "swarm_board", {}, LEAD)
+  assert.ok(board.content.length < 6000)
+  await cleanup()
+})
+
+test("TUI progress: live metadata with title and per-member lines", async () => {
+  const dir = await tempDir()
+  const updates = []
+  const { tools, cleanup } = await boot(dir, { behaviour: (_sid, _text, s) => ({ delay: who(s) === "slowpoke" ? 1400 : 60 }) })
+  const out = await call(
+    tools,
+    "swarm_run",
+    {
+      goal: "g",
+      tasks: [
+        { name: "quick", role: "research", prompt: "x" },
+        { name: "slowpoke", role: "code", prompt: "y" },
+      ],
+    },
+    { ...LEAD, progress: async (m) => updates.push(m) },
+  )
+  assert.ok(updates.length >= 3, `expected several progress updates, got ${updates.length}`)
+  assert.ok(updates.some((u) => /◉ slowpoke/.test(u.output) && /✓ quick/.test(u.output)), "mixed live state shown")
+  assert.ok(updates.some((u) => /tool · read/.test(u.output)), "live activity shown")
+  const last = updates.at(-1)
+  assert.match(last.title, /^⬢ swarm · 2\/2 done · /)
+  assert.equal(last.running, 0)
+  assert.equal(last.members.length, 2)
+  assert.match(out.metadata.title, /2\/2 done/)
+  assert.match(out.content, /ALL DONE ✓/)
+  await cleanup()
+})
+
+test("stopping the tool call interrupts the wave and still returns a summary", async () => {
+  const dir = await tempDir()
+  const { tools, log, cleanup } = await boot(dir, { options: { notify: true }, behaviour: () => ({ hang: true }) })
+  const controller = new AbortController()
+  const run = call(tools, "swarm_run", { goal: "g", tasks: [{ name: "busy", role: "code", prompt: "hang" }] }, { ...LEAD, signal: controller.signal })
+  await sleep(60)
+  controller.abort()
+  const out = await run
+  assert.match(out.content, /busy — FAILED/)
+  assert.match(out.content, /stopped by the user/)
+  assert.equal(log.prompts.length, 1, "no retry after a user stop")
+  assert.equal(log.interrupted.length, 1)
+  assert.equal(log.pushes.length, 1)
+  assert.equal(log.pushes[0].attention, true)
+  await cleanup()
+})
+
+test("swarm_send reaches a member parked in swarm_wait in its current turn", async () => {
+  const dir = await tempDir()
+  let got
+  const env = await boot(dir, {
+    behaviour: (_sid, text, session) =>
+      who(session) === "mason" && text.includes("long job")
+        ? {
+            during: async (me) => {
+              got = (await call(env.tools, "swarm_wait", { timeout: 5 }, me)).content
+            },
+            reply: "done after the hint\nRESULT: DONE — used the hint",
+          }
+        : {},
+  })
+  const run = call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "mason", role: "code", prompt: "long job" }] }, LEAD)
+  await sleep(80)
+  const sent = await call(env.tools, "swarm_send", { to: "mason", text: "hint: use the cache" }, LEAD)
+  await run
+  assert.match(got, /★ #\d+ lead → @mason: hint: use the cache/)
+  assert.match(sent.content, /\[mason\] OK · DONE/)
+  assert.match(sent.content, /\(delivered in-turn\)/)
+  assert.equal(env.log.prompts.length, 1, "no second turn for a delivered message")
+  await env.cleanup()
 })

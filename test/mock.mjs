@@ -55,14 +55,23 @@ function eventBus() {
 }
 
 /**
- * behaviour(sessionID, text, session) -> { reply?: string, delay?: number, hang?: boolean, fail?: string }
+ * behaviour(sessionID, text, session) -> {
+ *   reply?: string        final assistant text (default: a report ending in "RESULT: DONE — …")
+ *   delay?: number        turn duration in ms (default 30)
+ *   hang?: boolean        never finishes (until interrupted)
+ *   fail?: string         the turn fails with this error
+ *   quiet?: boolean       emit no live tool event
+ *   during?: ({ sessionID, agent }) => Promise<void>
+ *                         runs mid-turn, after the tool event: lets a test act as the member
+ *                         (call swarm_post / swarm_ask / swarm_wait with its context)
+ * }
  */
 export function makeContext(directory, { options = {}, behaviour } = {}) {
   const agents = new Map()
   const tools = new Map()
   const commands = new Map()
   const sessions = new Map()
-  const log = { prompts: [], removed: [], interrupted: [], created: [], overlap: 0 }
+  const log = { prompts: [], removed: [], interrupted: [], created: [], overlap: 0, pushes: [] }
   const bus = eventBus()
   let seq = 0
   const busy = new Set()
@@ -101,6 +110,15 @@ export function makeContext(directory, { options = {}, behaviour } = {}) {
       },
     },
     event: { subscribe: (opts) => bus.subscribe(opts) },
+    experimental: {
+      push: {
+        async send(notification) {
+          log.pushes.push(notification)
+        },
+        async clear() {},
+        hook: async () => ({ async dispose() {} }),
+      },
+    },
     session: {
       async create(input) {
         const id = `ses_${++seq}`
@@ -131,26 +149,37 @@ export function makeContext(directory, { options = {}, behaviour } = {}) {
         s.messages.push({ type: "user", content: [{ type: "text", text }] })
         const plan = (behaviour && behaviour(sessionID, text, s)) || {}
         s.pending = new Promise((resolve, reject) => {
+          let cancelled = false
           s.cancel = () => {
+            cancelled = true
             busy.delete(sessionID)
             reject(new Error("interrupted"))
           }
           if (plan.hang) return
-          setTimeout(() => {
+          const half = (plan.delay ?? 30) / 2
+          setTimeout(async () => {
             // Simulate live tool activity.
-            bus.emit({ type: "session.tool.input.started", data: { sessionID, id: "t1", name: "read" } })
+            if (!plan.quiet) bus.emit({ type: "session.tool.input.started", data: { sessionID, id: "t1", name: "read" } })
+            if (plan.during) {
+              try {
+                await plan.during({ sessionID, agent: s.agent })
+              } catch (error) {
+                log.duringErrors = [...(log.duringErrors ?? []), String(error?.stack ?? error)]
+              }
+            }
             setTimeout(() => {
+              if (cancelled) return
               busy.delete(sessionID)
               if (plan.fail) return reject(new Error(plan.fail))
               const prior = s.messages.filter((m) => m.type === "assistant").length
               s.messages.push({
                 type: "assistant",
                 tokens: { input: 100, output: 10 + prior },
-                content: [{ type: "text", text: plan.reply ?? `report from ${s.agent}` }],
+                content: [{ type: "text", text: plan.reply ?? `report from ${s.agent}\n\nRESULT: DONE — report from ${s.agent}` }],
               })
               resolve()
-            }, (plan.delay ?? 30) / 2)
-          }, (plan.delay ?? 30) / 2)
+            }, half)
+          }, half)
         })
         s.pending.catch(() => {})
       },
