@@ -77,16 +77,52 @@ Plugin options: `timeoutMs` (default 20 min per member turn) and `concurrency`
 ## Dashboard
 
 `/swarm` is a plugin command: it starts a local web dashboard on `127.0.0.1` and
-opens it in Chrome directly — no model turn, no prompt, no tokens. It shows a
-live hive graph with animated wires (lead → member and member → lead), the
-member cards with role/runs/state, the top interaction pairs, and the shared
-board, refreshing every 2 seconds. `swarm_view` still prints the plain-text
-version, and `swarm_ui` is the model-callable equivalent.
+opens it in Chrome directly — no model turn, no prompt, no tokens. It shows:
+
+- **Mission** with a live progress bar for the current wave (done / working / queued / failed).
+- **Stats**: members, how many are working right now, board messages and tokens used.
+- **Hive graph** with animated wires (lead → member, member → lead, member ↔ member).
+  Tap a node to trace its wires and filter the board to it; large hives get a second ring.
+- **Members**: role, model, runs, last turn time, tokens, the current task and a live
+  activity line (`tool · edit`, `$ npm test`, `thinking`) taken from OpenCode's event stream.
+  Tap a member to open its detail sheet: current/last task, the full last report
+  (with copy buttons) and its messages.
+- **Runs**: the latest waves with each member's result and duration.
+- **Board**: search (`/` focuses it), per-member filter chips, long messages collapse with
+  "show more", failed rows are marked.
+
+Updates are pushed over Server-Sent Events (`/api/events`), with automatic fallback
+to polling `/api/state` every 2 s; the header pill shows LIVE / RECONNECTING / OFFLINE.
+The server only answers requests whose `Host` is `127.0.0.1`/`localhost`.
+`swarm_view` still prints the plain-text version, and `swarm_ui` is the model-callable
+equivalent.
 
 The port is written to `.swarm/<session>/ui.port` for manual opening. Each
 session gets its own dashboard server and its own data — two sessions are never
-mixed in one view.
+mixed in one view. Servers and the event subscription are closed when the plugin unloads.
 
 Old single-directory swarms (`.swarm/members.json` at the project root) are moved
 once, automatically, into the coordinator session that owned them.
+
+## Reliability
+
+- A member runs one turn at a time: a `swarm_send` to a member that is still busy waits
+  for its current turn instead of prompting the same session twice.
+- `concurrency` limits parallel member turns across `swarm_run` *and* `swarm_send @all`.
+- The same name twice in one `swarm_run` is merged into one turn (and reported).
+- A turn that hits `timeoutMs` is interrupted and reported as failed; it is not silently
+  restarted. Only a member whose session was deleted outside the swarm gets one fresh retry.
+- Board rows are written in order; the roster is written atomically and keeps each
+  member's last task, last report, duration and token use across restarts.
+
+## Development
+
+Requires Node 22.18+ for the tests (they import `index.ts` directly).
+
+```sh
+npm install
+npm test          # end-to-end tests against an in-memory OpenCode context
+npm run typecheck # tsc against @opencode/plugin types
+npm run demo      # fake swarm + live dashboard without OpenCode; open the printed URL
+```
 

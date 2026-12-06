@@ -3,7 +3,7 @@ import { mkdir, writeFile, readFile, appendFile, readdir, rename } from "node:fs
 import { readFileSync } from "node:fs"
 import { join, basename } from "node:path"
 import { randomUUID } from "node:crypto"
-import { createServer } from "node:http"
+import { createServer, type Server, type ServerResponse } from "node:http"
 import { spawnSync } from "node:child_process"
 
 /**
@@ -249,6 +249,7 @@ function launchBrowser(url: string): string {
     ["am", ["start", "-a", "android.intent.action.VIEW", "-d", url, "-p", "com.android.chrome"]],
     ["am", ["start", "-a", "android.intent.action.VIEW", "-d", url]],
     ["termux-open-url", [url]],
+    ["open", [url]],
     ["xdg-open", [url]],
   ]
   for (const [command, args] of candidates) {
@@ -260,6 +261,22 @@ function launchBrowser(url: string): string {
   return ""
 }
 
+/** Small FIFO semaphore: at most `size` tasks run at once. */
+function semaphore(size: number) {
+  let active = 0
+  const waiting: Array<() => void> = []
+  return async function run<T>(fn: () => Promise<T>): Promise<T> {
+    if (active >= size) await new Promise<void>((resolve) => waiting.push(resolve))
+    active += 1
+    try {
+      return await fn()
+    } finally {
+      active -= 1
+      waiting.shift()?.()
+    }
+  }
+}
+
 type Member = {
   name: string
   role: Role
@@ -269,6 +286,16 @@ type Member = {
   createdAt: string
   runs: number
   status: "idle" | "working" | "failed"
+  /** Prompt of the current (or last) turn. */
+  task?: string
+  startedAt?: string
+  finishedAt?: string
+  lastReport?: string
+  lastMs?: number
+  tokensIn?: number
+  tokensOut?: number
+  /** Transient: what the member is doing right now (tool / shell). Not persisted. */
+  activity?: { text: string; time: string }
 }
 
 type RosterFile = {
@@ -276,7 +303,15 @@ type RosterFile = {
   createdAt: string
   boardSeq: number
   goal?: string
-  members: Record<string, Member>
+  members: Record<string, Omit<Member, "activity">>
+}
+
+type RunSummary = {
+  id: string
+  goal: string
+  startedAt: string
+  endedAt?: string
+  members: Array<{ name: string; role: Role; status: "queued" | "working" | "ok" | "failed"; ms?: number }>
 }
 
 type Swarm = {
@@ -285,6 +320,7 @@ type Swarm = {
   members: Map<string, Member>
   buildState(): Promise<any>
   ensureUi(): Promise<number>
+  closeUi(): Promise<void>
   runTasks(goal: string, tasks: any[], parentID: string): Promise<{ content: string; metadata: any }>
   send(to: string, text: string, wake: boolean, parentID: string): Promise<string>
   dashboard(): Promise<string>
@@ -293,7 +329,11 @@ type Swarm = {
   post(agent: string, text: string): Promise<number>
   board(since?: number, limit?: number): Promise<any[]>
   head(): number
+  memberBySession(sessionID: string): Member | undefined
+  touch(): void
 }
+
+const MAX_REPORT = 60_000
 
 export default Plugin.define({
   id: "swarm",
@@ -321,11 +361,30 @@ export default Plugin.define({
       const members = new Map<string, Member>()
       const registrations = new Map<string, { dispose(): Promise<void> }>()
       const byAgent = new Map<string, string>()
+      const memberLocks = new Map<string, Promise<unknown>>()
+      const limit = semaphore(concurrency)
+      const runs: RunSummary[] = []
       let boardSeq = 0
       let lastGoal = ""
       let rosterCreated = new Date().toISOString()
       let saveChain: Promise<void> = Promise.resolve()
+      let boardChain: Promise<void> = Promise.resolve()
       let self: Swarm
+
+      // --- change notification for the live UI (server-sent events) ---------
+      const listeners = new Set<() => void>()
+      let notifyTimer: any
+      function touch() {
+        if (notifyTimer) return
+        notifyTimer = setTimeout(() => {
+          notifyTimer = undefined
+          for (const listener of listeners) {
+            try {
+              listener()
+            } catch {}
+          }
+        }, 120)
+      }
 
       const memberID = (name: string) => `swarm-${slug(name)}-${shortHash(`${key}:${name}`)}`
 
@@ -338,15 +397,24 @@ export default Plugin.define({
           for (const [name, value] of Object.entries<any>(raw?.members ?? {})) {
             if (!value || typeof value !== "object") continue
             const role: Role = (ROLES as readonly string[]).includes(value.role) ? value.role : "research"
+            const str = (v: any) => (typeof v === "string" ? v : undefined)
             members.set(name, {
               name,
               role,
-              model: typeof value.model === "string" ? value.model : undefined,
-              agentID: typeof value.agentID === "string" ? value.agentID : memberID(name),
-              sessionID: typeof value.sessionID === "string" ? value.sessionID : undefined,
-              createdAt: typeof value.createdAt === "string" ? value.createdAt : new Date().toISOString(),
+              model: str(value.model),
+              agentID: str(value.agentID) ?? memberID(name),
+              sessionID: str(value.sessionID),
+              createdAt: str(value.createdAt) ?? new Date().toISOString(),
               runs: Number(value.runs) || 0,
-              status: "idle",
+              // A member that was mid-turn when OpenCode stopped is not working any more.
+              status: value.status === "failed" ? "failed" : "idle",
+              task: str(value.task),
+              startedAt: str(value.startedAt),
+              finishedAt: str(value.finishedAt),
+              lastReport: str(value.lastReport),
+              lastMs: Number(value.lastMs) || undefined,
+              tokensIn: Number(value.tokensIn) || 0,
+              tokensOut: Number(value.tokensOut) || 0,
             })
           }
         } catch {}
@@ -360,35 +428,76 @@ export default Plugin.define({
             } catch {}
           }
         } catch {}
+        try {
+          const entries = await readdir(runsDir, { withFileTypes: true })
+          for (const entry of entries) {
+            if (!entry.isDirectory()) continue
+            try {
+              const manifest = JSON.parse(await readFile(join(runsDir, entry.name, "manifest.json"), "utf8"))
+              runs.push({
+                id: String(manifest.runId ?? entry.name),
+                goal: String(manifest.goal ?? ""),
+                startedAt: String(manifest.startedAt ?? manifest.createdAt ?? ""),
+                endedAt: String(manifest.endedAt ?? manifest.createdAt ?? ""),
+                members: (Array.isArray(manifest.results) ? manifest.results : []).map((r: any) => ({
+                  name: String(r.member),
+                  role: r.role,
+                  status: r.status === "ok" ? "ok" : "failed",
+                  ms: Number(r.ms) || undefined,
+                })),
+              })
+            } catch {}
+          }
+          runs.sort((a, b) => a.startedAt.localeCompare(b.startedAt))
+          if (runs.length > 30) runs.splice(0, runs.length - 30)
+        } catch {}
       }
 
       function saveRoster(): Promise<void> {
+        const plain: Record<string, Omit<Member, "activity">> = {}
+        for (const [name, member] of members) {
+          const { activity: _activity, ...rest } = member
+          plain[name] = rest
+        }
         const snapshot: RosterFile = {
           title: basename(root) || "swarm",
           createdAt: rosterCreated,
           boardSeq,
           goal: lastGoal,
-          members: Object.fromEntries(members),
+          members: plain,
         }
+        touch()
         saveChain = saveChain
           .then(async () => {
             await mkdir(swarmDir, { recursive: true })
-            await writeFile(rosterPath, JSON.stringify(snapshot, null, 2), "utf8")
+            const tmp = `${rosterPath}.tmp`
+            await writeFile(tmp, JSON.stringify(snapshot, null, 2), "utf8")
+            await rename(tmp, rosterPath)
           })
           .catch(() => {})
         return saveChain
       }
 
-      async function boardAppend(agent: string, text: string, to?: string): Promise<number> {
+      function boardAppend(agent: string, text: string, to?: string): Promise<number> {
         boardSeq += 1
-        const row: any = { seq: boardSeq, agent, text, time: new Date().toISOString() }
+        const seq = boardSeq
+        const row: any = { seq, agent, text, time: new Date().toISOString() }
         if (to) row.to = to
-        await mkdir(swarmDir, { recursive: true })
-        await appendFile(boardPath, `${JSON.stringify(row)}\n`, "utf8").catch(() => {})
-        return boardSeq
+        // Serialise writes so rows land in seq order even when members post at once.
+        boardChain = boardChain
+          .then(async () => {
+            await mkdir(swarmDir, { recursive: true })
+            await appendFile(boardPath, `${JSON.stringify(row)}\n`, "utf8")
+          })
+          .catch(() => {})
+        return boardChain.then(() => {
+          touch()
+          return seq
+        })
       }
 
-      async function boardRead(since = 0, limit = 40): Promise<any[]> {
+      async function boardRead(since = 0, limitRows = 40): Promise<any[]> {
+        await boardChain
         try {
           const text = await readFile(boardPath, "utf8")
           const rows: any[] = []
@@ -399,7 +508,7 @@ export default Plugin.define({
               if (Number(row?.seq) > since) rows.push(row)
             } catch {}
           }
-          return rows.slice(-Math.max(1, limit))
+          return rows.slice(-Math.max(1, limitRows))
         } catch {
           return []
         }
@@ -432,6 +541,7 @@ export default Plugin.define({
         }
         const now = Date.now()
         const interactions = [...wires.values()]
+          .filter((wire) => wire.from === "lead" || wire.to === "lead" || members.has(wire.from) || members.has(wire.to))
           .map((wire) => {
             const age = now - new Date(wire.last).getTime()
             const target = members.get(wire.to)
@@ -440,58 +550,187 @@ export default Plugin.define({
           })
           .sort((a, b) => b.last.localeCompare(a.last))
 
+        let tokensIn = 0
+        let tokensOut = 0
+        for (const member of members.values()) {
+          tokensIn += member.tokensIn ?? 0
+          tokensOut += member.tokensOut ?? 0
+        }
+
         return {
           title: basename(root) || "swarm",
           session: key,
           dir: root,
           goal: lastGoal,
           head: boardSeq,
-          updated: new Date().toISOString(),
-          members: [...members.values()].map((member) => ({
-            name: member.name,
-            role: member.role,
-            runs: member.runs,
-            status: member.status,
-            model: member.model ?? null,
-            last: lastSeen.get(member.name) ?? member.createdAt,
-            created: member.createdAt,
-          })),
+          now: new Date(now).toISOString(),
+          updated: new Date(now).toISOString(),
+          tokens: { input: tokensIn, output: tokensOut },
+          concurrency,
+          members: [...members.values()]
+            .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+            .map((member) => ({
+              name: member.name,
+              role: member.role,
+              runs: member.runs,
+              status: member.status,
+              model: member.model ?? null,
+              last: lastSeen.get(member.name) ?? member.finishedAt ?? member.createdAt,
+              created: member.createdAt,
+              task: member.task ? oneLine(member.task, 240) : null,
+              startedAt: member.startedAt ?? null,
+              finishedAt: member.finishedAt ?? null,
+              ms: member.lastMs ?? null,
+              tokens: { input: member.tokensIn ?? 0, output: member.tokensOut ?? 0 },
+              activity: member.activity ?? null,
+              summary: member.lastReport ? oneLine(member.lastReport, 200) : null,
+            })),
           board: rows.slice(-150).map((row) => ({ seq: row.seq, agent: row.agent, text: row.text, time: row.time, to: row.to ?? null })),
           interactions,
+          runs: runs.slice(-12).reverse(),
         }
       }
 
+      async function memberDetail(name: string) {
+        const member = members.get(name)
+        if (!member) return undefined
+        const rows = await boardRead(0, 500)
+        return {
+          name: member.name,
+          role: member.role,
+          model: member.model ?? null,
+          status: member.status,
+          runs: member.runs,
+          created: member.createdAt,
+          task: member.task ?? null,
+          startedAt: member.startedAt ?? null,
+          finishedAt: member.finishedAt ?? null,
+          ms: member.lastMs ?? null,
+          tokens: { input: member.tokensIn ?? 0, output: member.tokensOut ?? 0 },
+          activity: member.activity ?? null,
+          report: member.lastReport ?? null,
+          session: member.sessionID ?? null,
+          board: rows
+            .filter((row) => row?.agent === name || row?.to === name || row?.to === "@all")
+            .slice(-30)
+            .map((row) => ({ seq: row.seq, agent: row.agent, text: row.text, time: row.time, to: row.to ?? null })),
+        }
+      }
+
+      // --- live dashboard server ------------------------------------------
       let uiPort: number | undefined
       let uiStart: Promise<number> | undefined
+      let uiServer: Server | undefined
+      const streams = new Set<ServerResponse>()
+
+      function hostAllowed(host: string | undefined): boolean {
+        if (!host) return true
+        const name = host.replace(/:\d+$/, "").replace(/^\[|\]$/g, "").toLowerCase()
+        return name === "127.0.0.1" || name === "localhost" || name === "::1"
+      }
+
+      function json(response: ServerResponse, status: number, value: unknown) {
+        response.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" })
+        response.end(JSON.stringify(value))
+      }
+
       function ensureUi(): Promise<number> {
         if (uiPort) return Promise.resolve(uiPort)
         if (uiStart) return uiStart
         uiStart = new Promise<number>((resolve, reject) => {
           const server = createServer(async (request, response) => {
-            const path = (request.url ?? "/").split("?")[0]
+            // Refuse DNS-rebinding style requests: the dashboard is for this machine only.
+            if (!hostAllowed(request.headers.host)) {
+              response.writeHead(403, { "content-type": "text/plain; charset=utf-8" })
+              response.end("forbidden")
+              return
+            }
+            const url = new URL(request.url ?? "/", "http://127.0.0.1")
+            const path = url.pathname
             try {
               if (path === "/api/state") {
-                const body = JSON.stringify(await buildState())
-                response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" })
-                response.end(body)
+                json(response, 200, await buildState())
+                return
+              }
+              if (path === "/api/member") {
+                const detail = await memberDetail(url.searchParams.get("name") ?? "")
+                if (!detail) return json(response, 404, { error: "no such member" })
+                json(response, 200, detail)
+                return
+              }
+              if (path === "/api/events") {
+                response.writeHead(200, {
+                  "content-type": "text/event-stream; charset=utf-8",
+                  "cache-control": "no-store",
+                  connection: "keep-alive",
+                  "x-accel-buffering": "no",
+                })
+                response.write("retry: 2000\n\n")
+                let sending = false
+                let again = false
+                const push = async () => {
+                  if (sending) {
+                    again = true
+                    return
+                  }
+                  sending = true
+                  try {
+                    do {
+                      again = false
+                      const state = await buildState()
+                      response.write(`event: state\ndata: ${JSON.stringify(state)}\n\n`)
+                    } while (again)
+                  } catch {
+                  } finally {
+                    sending = false
+                  }
+                }
+                const ping = setInterval(() => {
+                  // Keeps proxies open and refreshes relative times / live wires.
+                  void push()
+                }, 5000)
+                listeners.add(push)
+                streams.add(response)
+                const close = () => {
+                  clearInterval(ping)
+                  listeners.delete(push)
+                  streams.delete(response)
+                }
+                request.on("close", close)
+                response.on("error", close)
+                void push()
                 return
               }
               if (path === "/" || path === "/index.html") {
-                response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" })
+                response.writeHead(200, {
+                  "content-type": "text/html; charset=utf-8",
+                  "cache-control": "no-store",
+                  "x-content-type-options": "nosniff",
+                  "referrer-policy": "no-referrer",
+                })
                 response.end(UI_PAGE)
+                return
+              }
+              if (path === "/favicon.ico") {
+                response.writeHead(204)
+                response.end()
                 return
               }
               response.writeHead(404, { "content-type": "text/plain; charset=utf-8" })
               response.end("not found")
             } catch (error: any) {
-              response.writeHead(500, { "content-type": "text/plain; charset=utf-8" })
+              if (!response.headersSent) response.writeHead(500, { "content-type": "text/plain; charset=utf-8" })
               response.end(String(error?.message ?? error))
             }
           })
-          server.on("error", reject)
+          server.on("error", (error) => {
+            uiStart = undefined
+            reject(error)
+          })
           server.listen(0, "127.0.0.1", () => {
             const address = server.address()
             uiPort = typeof address === "object" && address ? address.port : 0
+            uiServer = server
             void mkdir(swarmDir, { recursive: true })
               .then(() => writeFile(join(swarmDir, "ui.port"), String(uiPort), "utf8"))
               .catch(() => {})
@@ -501,19 +740,35 @@ export default Plugin.define({
         return uiStart
       }
 
+      async function closeUi() {
+        for (const response of streams) {
+          try {
+            response.end()
+          } catch {}
+        }
+        streams.clear()
+        listeners.clear()
+        const server = uiServer
+        uiServer = undefined
+        uiPort = undefined
+        uiStart = undefined
+        if (server) await new Promise<void>((resolve) => server.close(() => resolve()))
+      }
+
+      // --- members ----------------------------------------------------------
       async function registerMember(member: Member) {
         const previous = registrations.get(member.agentID)
         if (previous) await previous.dispose().catch(() => {})
         const registration = await ctx.agent.transform((editor) => {
-          editor.update(member.agentID, (agent) => {
-            agent.name = `Swarm · ${member.name}`
+          editor.update(member.agentID as any, (agent) => {
+            agent.name = `Swarm · ${member.name}` as any
             agent.description = `${member.role} member of the Swarm hive: ${member.name}`
             agent.mode = "subagent"
             agent.hidden = true
             agent.system = ROLE_SYSTEM[member.role]
             agent.permissions = rolePermissions(member.role)
             const model = member.model ? parseModel(member.model) : undefined
-            if (model) agent.model = model
+            if (model) agent.model = model as any
           })
         })
         registrations.set(member.agentID, registration)
@@ -525,9 +780,12 @@ export default Plugin.define({
         const existing = members.get(name)
         if (existing && existing.role === role && existing.model === model) return existing
         if (existing) {
+          if (existing.status === "working") {
+            throw new Error(`member '${name}' is busy; wait for it before changing its role or model`)
+          }
           if (existing.sessionID) {
             sessionOwner.delete(existing.sessionID)
-            await ctx.session.remove({ sessionID: existing.sessionID }).catch(() => {})
+            await ctx.session.remove({ sessionID: existing.sessionID as any }).catch(() => {})
           }
           existing.role = role
           existing.model = model
@@ -545,6 +803,8 @@ export default Plugin.define({
           createdAt: new Date().toISOString(),
           runs: 0,
           status: "idle",
+          tokensIn: 0,
+          tokensOut: 0,
         }
         members.set(name, member)
         await registerMember(member)
@@ -558,78 +818,120 @@ export default Plugin.define({
           agent: member.agentID,
           title: `swarm · ${member.name}`,
           permissions: [],
-        })
+        } as any)
         member.sessionID = session.id
         sessionOwner.set(session.id, self)
         await saveRoster()
         return session.id
       }
 
-      async function runMember(member: Member, goal: string, prompt: string, parentID: string) {
-        const started = Date.now()
-        member.status = "working"
-        let sessionID = member.sessionID
+      /** One member handles one turn at a time; a second wake waits for the first. */
+      function withMemberLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
+        const previous = memberLocks.get(name) ?? Promise.resolve()
+        const next = previous.catch(() => {}).then(fn)
+        memberLocks.set(name, next)
+        return next.finally(() => {
+          if (memberLocks.get(name) === next) memberLocks.delete(name)
+        })
+      }
+
+      async function turn(sessionID: string, text: string) {
+        await ctx.session.prompt({ sessionID, text } as any)
+        let timedOut = false
         try {
-          if (!sessionID) sessionID = await newSession(member, parentID)
-          const text = [
-            `OVERALL GOAL: ${goal}`,
-            `MESSAGE FROM LEAD: ${prompt}`,
-            `WORKING DIRECTORY: ${root}`,
-            "",
-            "Constraints:",
-            "- Stay strictly inside your role and this message.",
-            "- Do not spawn other agents or delegate.",
-            "- You may read/update this swarm's board with swarm_board and swarm_post.",
-            "- Verify your work where possible and report exact commands you ran.",
-            "- Finish with a concise report. No filler.",
-          ].join("\n")
-
-          try {
-            await ctx.session.prompt({ sessionID, text })
-            await withTimeout(ctx.session.wait({ sessionID }), timeoutMs, () => {
-              void ctx.session.interrupt({ sessionID, resume: false }).catch(() => {})
-            })
-          } catch (error: any) {
-            // The stored session may have been deleted outside the swarm; retry once fresh.
-            if (!member.sessionID) throw error
-            sessionOwner.delete(member.sessionID)
-            member.sessionID = undefined
-            sessionID = await newSession(member, parentID)
-            await ctx.session.prompt({ sessionID, text })
-            await withTimeout(ctx.session.wait({ sessionID }), timeoutMs, () => {
-              void ctx.session.interrupt({ sessionID, resume: false }).catch(() => {})
-            })
-          }
-
-          const messages = await ctx.session.context({ sessionID })
-          const result = assistantText(messages)
-          const report = result.text || "(member produced no text report)"
-          member.runs += 1
-          member.status = "idle"
-          await saveRoster()
-          await boardAppend(member.name, `done: ${oneLine(report, 280)}`, "lead")
-          return {
-            member: member.name,
-            status: "ok" as const,
-            report,
-            input: result.input,
-            output: result.output,
-            ms: Date.now() - started,
-          }
+          await withTimeout(ctx.session.wait({ sessionID } as any), timeoutMs, () => {
+            timedOut = true
+            void ctx.session.interrupt({ sessionID, resume: false } as any).catch(() => {})
+          })
         } catch (error: any) {
-          member.status = "failed"
-          await saveRoster()
-          const message = String(error?.message ?? error)
-          await boardAppend(member.name, `failed: ${oneLine(message, 200)}`, "lead")
-          return {
-            member: member.name,
-            status: "failed" as const,
-            report: message,
-            input: 0,
-            output: 0,
-            ms: Date.now() - started,
-          }
+          if (timedOut) error.swarmTimeout = true
+          throw error
         }
+      }
+
+      function runMember(member: Member, goal: string, prompt: string, parentID: string, onStart?: () => void) {
+        return withMemberLock(member.name, () =>
+          limit(async () => {
+            onStart?.()
+            const started = Date.now()
+            member.status = "working"
+            member.task = prompt
+            member.startedAt = new Date(started).toISOString()
+            member.activity = { text: "starting", time: member.startedAt }
+            await saveRoster()
+            let sessionID = member.sessionID
+            try {
+              if (!sessionID) sessionID = await newSession(member, parentID)
+              const text = [
+                `OVERALL GOAL: ${goal}`,
+                `MESSAGE FROM LEAD: ${prompt}`,
+                `WORKING DIRECTORY: ${root}`,
+                `YOUR NAME IN THE SWARM: ${member.name} (${member.role})`,
+                "",
+                "Constraints:",
+                "- Stay strictly inside your role and this message.",
+                "- Do not spawn other agents or delegate.",
+                "- You may read/update this swarm's board with swarm_board and swarm_post.",
+                "- Verify your work where possible and report exact commands you ran.",
+                "- Finish with a concise report. No filler.",
+              ].join("\n")
+
+              try {
+                await turn(sessionID, text)
+              } catch (error: any) {
+                // A timed-out turn is a real failure: do not silently start it over.
+                if (error?.swarmTimeout) throw error
+                // The stored session may have been deleted outside the swarm; retry once fresh.
+                if (!member.sessionID) throw error
+                sessionOwner.delete(member.sessionID)
+                member.sessionID = undefined
+                sessionID = await newSession(member, parentID)
+                await turn(sessionID, text)
+              }
+
+              const messages = await ctx.session.context({ sessionID } as any)
+              const result = assistantText(messages as any)
+              const report = result.text || "(member produced no text report)"
+              const ms = Date.now() - started
+              member.runs += 1
+              member.status = "idle"
+              member.lastReport = report.slice(0, MAX_REPORT)
+              member.lastMs = ms
+              member.finishedAt = new Date().toISOString()
+              // context() returns the whole conversation, so its token sums are cumulative.
+              member.tokensIn = Math.max(member.tokensIn ?? 0, result.input)
+              member.tokensOut = Math.max(member.tokensOut ?? 0, result.output)
+              member.activity = undefined
+              await saveRoster()
+              await boardAppend(member.name, `done: ${oneLine(report, 280)}`, "lead")
+              return {
+                member: member.name,
+                status: "ok" as const,
+                report,
+                input: result.input,
+                output: result.output,
+                ms,
+              }
+            } catch (error: any) {
+              const message = String(error?.message ?? error)
+              member.status = "failed"
+              member.lastReport = `FAILED: ${message}`
+              member.lastMs = Date.now() - started
+              member.finishedAt = new Date().toISOString()
+              member.activity = undefined
+              await saveRoster()
+              await boardAppend(member.name, `failed: ${oneLine(message, 200)}`, "lead")
+              return {
+                member: member.name,
+                status: "failed" as const,
+                report: message,
+                input: 0,
+                output: 0,
+                ms: Date.now() - started,
+              }
+            }
+          }),
+        )
       }
 
       function clock(iso: string): string {
@@ -663,10 +965,10 @@ export default Plugin.define({
         const out: string[] = []
 
         out.push(top)
-        out.push(box(`⬢ SWARM  ${title}`))
+        out.push(box(`⬢ SWARM  ${title}`.slice(0, inner)))
         out.push(box(`session · ${key.slice(0, 24)}`))
         if (lastGoal) out.push(box(`goal · ${oneLine(lastGoal, inner - 9)}`))
-        out.push(box(`${members.size} member(s) · ${rows.length} board message(s) · head #${boardSeq}`))
+        out.push(box(`${members.size} member(s) · ${rows.length} board message(s) · head #${boardSeq}`.slice(0, inner)))
         out.push(bottom)
 
         if (members.size === 0) {
@@ -677,13 +979,14 @@ export default Plugin.define({
 
         out.push("", "  MEMBERS")
         out.push("  ──────────────────────────────────────────────────────────")
-        out.push("  NAME          ROLE      RUNS   STATE     LAST")
+        out.push("  NAME          ROLE      RUNS   STATE      LAST")
         const ordered = [...members.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
         for (const member of ordered) {
           const glyph = member.status === "working" ? "◉" : member.status === "failed" ? "✕" : "○"
           out.push(
-            `  ${member.name.slice(0, 12).padEnd(13)} ${member.role.padEnd(9)} ${String(member.runs).padEnd(6)} ${`${glyph} ${member.status}`.padEnd(9)} ${ago(lastSeen.get(member.name) ?? member.createdAt)}`,
+            `  ${member.name.slice(0, 12).padEnd(13)} ${member.role.padEnd(9)} ${String(member.runs).padEnd(6)} ${`${glyph} ${member.status}`.padEnd(10)} ${ago(lastSeen.get(member.name) ?? member.createdAt)}`,
           )
+          if (member.status === "working" && member.activity) out.push(`                ↳ ${oneLine(member.activity.text, 52)}`)
         }
         out.push("", "  ○ idle   ◉ working   ✕ failed")
 
@@ -704,7 +1007,6 @@ export default Plugin.define({
 
       async function runTasks(goal: string, tasks: any[], parentID: string) {
         lastGoal = goal
-        await saveRoster()
         const runId = `${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`
         const runDir = join(runsDir, runId)
         await mkdir(runDir, { recursive: true }).catch(() => {})
@@ -717,28 +1019,66 @@ export default Plugin.define({
           model: typeof task?.model === "string" && task.model.trim() ? task.model.trim() : undefined,
         }))
 
-        for (const task of prepared) await createMember(task.name, task.role, task.model)
+        // One name may appear only once per wave with one role: later duplicates are merged.
+        const seen = new Map<string, (typeof prepared)[number]>()
+        const problems: string[] = []
+        for (const task of prepared) {
+          const first = seen.get(task.name)
+          if (!first) {
+            seen.set(task.name, task)
+            continue
+          }
+          first.prompt = `${first.prompt}\n\nALSO: ${task.prompt}`
+          problems.push(`'${task.name}' appeared more than once; its tasks were merged into one turn.`)
+        }
+        const unique = [...seen.values()]
 
-        const results: any[] = []
-        const queue = [...prepared]
-        const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
-          while (queue.length > 0) {
-            const task = queue.shift()
-            if (!task) break
+        const summary: RunSummary = {
+          id: runId,
+          goal,
+          startedAt: new Date().toISOString(),
+          members: unique.map((task) => ({ name: task.name, role: task.role, status: "queued" as const })),
+        }
+        runs.push(summary)
+        if (runs.length > 30) runs.splice(0, runs.length - 30)
+        await saveRoster()
+
+        const created: typeof unique = []
+        for (const task of unique) {
+          try {
+            await createMember(task.name, task.role, task.model)
+            created.push(task)
+          } catch (error: any) {
+            problems.push(String(error?.message ?? error))
+            const entry = summary.members.find((m) => m.name === task.name)
+            if (entry) entry.status = "failed"
+          }
+        }
+
+        const results = await Promise.all(
+          created.map(async (task) => {
             const member = members.get(task.name)!
+            const entry = summary.members.find((m) => m.name === task.name)!
             await boardAppend("lead", oneLine(task.prompt, 160) || `task for ${member.name}`, member.name)
-            const result = await runMember(member, goal, task.prompt, parentID)
+            const result = await runMember(member, goal, task.prompt, parentID, () => {
+              entry.status = "working"
+              touch()
+            })
+            entry.status = result.status
+            entry.ms = result.ms
+            touch()
             const reportPath = join(runDir, `${String(task.index).padStart(2, "0")}-${slug(task.name)}.md`)
             await writeFile(
               reportPath,
-              `# ${task.name}\n\n- role: ${task.role}\n- agent: ${member.agentID}\n- session: ${member.sessionID ?? "-"}\n- status: ${result.status}\n\n${result.report}\n`,
+              `# ${task.name}\n\n- role: ${task.role}\n- agent: ${member.agentID}\n- session: ${member.sessionID ?? "-"}\n- status: ${result.status}\n- duration: ${Math.round(result.ms / 1000)}s\n\n## Task\n\n${task.prompt}\n\n## Report\n\n${result.report}\n`,
               "utf8",
             ).catch(() => {})
-            results.push({ ...result, index: task.index, role: task.role, reportPath })
-          }
-        })
-        await Promise.all(workers)
+            return { ...result, index: task.index, role: task.role, reportPath }
+          }),
+        )
         results.sort((a, b) => a.index - b.index)
+        summary.endedAt = new Date().toISOString()
+        touch()
 
         await writeFile(
           join(runDir, "manifest.json"),
@@ -746,7 +1086,9 @@ export default Plugin.define({
             {
               runId,
               goal,
-              createdAt: new Date().toISOString(),
+              startedAt: summary.startedAt,
+              endedAt: summary.endedAt,
+              createdAt: summary.endedAt,
               directory: root,
               swarm: key,
               roster: [...members.values()].map((m) => ({ name: m.name, role: m.role, model: m.model, sessionID: m.sessionID })),
@@ -768,7 +1110,14 @@ export default Plugin.define({
         ).catch(() => {})
 
         const relativeRun = join(".swarm", key, "runs", runId)
-        const lines: string[] = [`SWARM ${runId} — ${results.length} member(s) — goal: ${goal}`, `reports: ${relativeRun}/`, ""]
+        const ok = results.filter((r) => r.status === "ok").length
+        const lines: string[] = [
+          `SWARM ${runId} — ${results.length} member(s), ${ok} ok, ${results.length - ok} failed — goal: ${goal}`,
+          `reports: ${relativeRun}/`,
+          "",
+        ]
+        for (const problem of problems) lines.push(`! ${problem}`)
+        if (problems.length) lines.push("")
         for (const result of results) {
           const budget = result.status === "ok" ? 3500 : 1200
           const body =
@@ -787,25 +1136,30 @@ export default Plugin.define({
       }
 
       async function send(to: string, text: string, wake: boolean, parentID: string): Promise<string> {
-        const targets = to === "@all" ? [...members.values()] : [members.get(to)].filter(Boolean) as Member[]
+        const targets = to === "@all" ? [...members.values()] : ([members.get(to)].filter(Boolean) as Member[])
         if (targets.length === 0) {
           return `swarm_send: no member named '${to}'. Known members: ${[...members.keys()].join(", ") || "(none)"}`
         }
         await boardAppend("lead", text, to === "@all" ? "@all" : to)
         if (!wake) return `swarm_send: posted to ${to} (not woken).`
-        const replies = await Promise.all(targets.map((member) => runMember(member, "Continue the swarm's goal.", text, parentID)))
-        return replies.map((r) => `[${r.member}] ${r.status.toUpperCase()}\n${r.report}`).join("\n\n")
+        const goal = lastGoal || "Continue the swarm's goal."
+        const replies = await Promise.all(targets.map((member) => runMember(member, goal, text, parentID)))
+        return replies.map((r) => `[${r.member}] ${r.status.toUpperCase()} (${Math.round(r.ms / 1000)}s)\n${r.report}`).join("\n\n")
       }
 
       async function kill(names: string[]): Promise<string> {
         const targets = names.includes("@all") ? [...members.keys()] : names
         const killed: string[] = []
+        const skipped: string[] = []
         for (const name of targets) {
           const member = members.get(name)
           if (!member) continue
           if (member.sessionID) {
+            if (member.status === "working") {
+              await ctx.session.interrupt({ sessionID: member.sessionID, resume: false } as any).catch(() => {})
+            }
             sessionOwner.delete(member.sessionID)
-            await ctx.session.remove({ sessionID: member.sessionID }).catch(() => {})
+            await ctx.session.remove({ sessionID: member.sessionID as any }).catch(() => {})
           }
           const registration = registrations.get(member.agentID)
           if (registration) await registration.dispose().catch(() => {})
@@ -815,8 +1169,13 @@ export default Plugin.define({
           members.delete(name)
           killed.push(name)
         }
+        for (const name of targets) if (!members.has(name) && !killed.includes(name)) skipped.push(name)
         await saveRoster()
-        return killed.length ? `killed: ${killed.join(", ")}` : "swarm_kill: no matching members."
+        if (killed.length) {
+          await boardAppend("lead", `retired: ${killed.join(", ")}`)
+          return `killed: ${killed.join(", ")}${skipped.length ? ` · unknown: ${skipped.join(", ")}` : ""}`
+        }
+        return `swarm_kill: no matching members.${skipped.length ? ` Unknown: ${skipped.join(", ")}` : ""}`
       }
 
       await loadRoster()
@@ -827,6 +1186,7 @@ export default Plugin.define({
         members,
         buildState,
         ensureUi,
+        closeUi,
         runTasks,
         send,
         dashboard,
@@ -834,14 +1194,21 @@ export default Plugin.define({
           if (members.size === 0) return "Swarm roster is empty. Use swarm_run with names you choose to grow it."
           const lines = [...members.values()].map(
             (m) =>
-              `${m.name} · ${m.role}${m.model ? ` · ${m.model}` : ""} · runs=${m.runs} · ${m.status} · session=${m.sessionID ? m.sessionID.slice(0, 12) : "-"}`,
+              `${m.name} · ${m.role}${m.model ? ` · ${m.model}` : ""} · runs=${m.runs} · ${m.status}${
+                m.status === "working" && m.activity ? ` (${oneLine(m.activity.text, 60)})` : ""
+              } · session=${m.sessionID ? m.sessionID.slice(0, 12) : "-"}`,
           )
           return [`SWARM (${members.size} members, board head #${boardSeq})`, ...lines].join("\n")
         },
         kill,
         post: (agent, text) => boardAppend(agent, text),
-        board: (since, limit) => boardRead(since, limit),
+        board: (since, limitRows) => boardRead(since, limitRows),
         head: () => boardSeq,
+        memberBySession(sessionID: string) {
+          for (const member of members.values()) if (member.sessionID === sessionID) return member
+          return undefined
+        },
+        touch,
       }
 
       for (const member of members.values()) {
@@ -888,7 +1255,7 @@ export default Plugin.define({
       for (const value of Object.values<any>(raw?.members ?? {})) {
         if (typeof value?.sessionID !== "string") continue
         try {
-          const info = await ctx.session.get({ sessionID: value.sessionID })
+          const info: any = await ctx.session.get({ sessionID: value.sessionID } as any)
           if (info?.parentID) {
             target = info.parentID
             break
@@ -928,9 +1295,39 @@ export default Plugin.define({
       }
     } catch {}
 
+    // Live activity: watch member sessions for tool and shell calls so the
+    // dashboard can show what each member is doing right now.
+    const events = new AbortController()
+    void (async () => {
+      try {
+        const stream = ctx.event.subscribe({
+          types: ["session.tool.input.started", "session.shell.started", "session.text.started", "session.reasoning.started"] as any,
+          signal: events.signal,
+        })
+        for await (const event of stream as AsyncIterable<any>) {
+          const sessionID = event?.data?.sessionID
+          if (typeof sessionID !== "string") continue
+          const swarm = sessionOwner.get(sessionID)
+          if (!swarm) continue
+          const member = swarm.memberBySession(sessionID)
+          if (!member || member.status !== "working") continue
+          let text = ""
+          if (event.type === "session.tool.input.started") text = `tool · ${String(event.data.name ?? "tool")}`
+          else if (event.type === "session.shell.started") text = `$ ${oneLine(String(event.data?.shell?.command ?? ""), 120)}`
+          else if (event.type === "session.text.started") text = "writing"
+          else if (event.type === "session.reasoning.started") text = "thinking"
+          if (!text) continue
+          member.activity = { text, time: new Date().toISOString() }
+          swarm.touch()
+        }
+      } catch {
+        // Event stream unavailable or closed: the dashboard simply shows no live activity.
+      }
+    })()
+
     await ctx.agent.transform((editor) => {
-      editor.update("swarm", (agent) => {
-        agent.name = "Swarm"
+      editor.update("swarm" as any, (agent) => {
+        agent.name = "Swarm" as any
         agent.description =
           "Lead orchestrator that builds its own persistent, named team of specialists and coordinates them through a shared board. Each session has its own swarm. Cannot edit files or run commands itself."
         agent.mode = "primary"
@@ -953,9 +1350,17 @@ export default Plugin.define({
           { action: "read", resource: "*.env", effect: "ask" },
           { action: "read", resource: "*.env.*", effect: "ask" },
           { action: "read", resource: "*.env.example", effect: "allow" },
-        ]
+        ] as any
       })
     })
+
+    async function openUi(sessionID: string) {
+      const swarm = await getSwarm(sessionID)
+      const port = await swarm.ensureUi()
+      const url = `http://127.0.0.1:${port}/`
+      const opened = launchBrowser(url)
+      return { swarm, port, url, opened }
+    }
 
     await ctx.tool.transform((editor) => {
       editor.add({
@@ -1003,7 +1408,7 @@ export default Plugin.define({
           const swarm = await getSwarm(context.sessionID)
           return swarm.runTasks(goal, tasks, context.sessionID)
         },
-      })
+      } as any)
 
       editor.add({
         name: "swarm_send",
@@ -1028,7 +1433,7 @@ export default Plugin.define({
           const content = await swarm.send(to, text, input?.wake !== false, context.sessionID)
           return { content }
         },
-      })
+      } as any)
 
       editor.add({
         name: "swarm_board",
@@ -1047,11 +1452,11 @@ export default Plugin.define({
           const rows = await swarm.board(Number(input?.since) || 0, Number(input?.limit) || 40)
           if (rows.length === 0) return { content: "(board is empty)" }
           return {
-            content: rows.map((row) => `#${row.seq} ${row.agent} · ${row.time}\n${row.text}`).join("\n\n"),
+            content: rows.map((row) => `#${row.seq} ${row.agent}${row.to ? ` → ${row.to}` : ""} · ${row.time}\n${row.text}`).join("\n\n"),
             metadata: { head: swarm.head() },
           }
         },
-      })
+      } as any)
 
       editor.add({
         name: "swarm_post",
@@ -1066,13 +1471,13 @@ export default Plugin.define({
         execute: async (input: any, context: any) => {
           const text = String(input?.text ?? "").trim()
           if (!text) return { content: "swarm_post: 'text' is required." }
-          const swarm = ownedSwarm(context)
+          const swarm = ownedSwarm(context) ?? swarms.get(safeKey(context?.sessionID))
           if (!swarm) return { content: "swarm_post: this agent is not part of a swarm." }
-          const agent = agentOwner.get(context.agent)?.name ?? "lead"
+          const agent = agentOwner.get(context.agent)?.name ?? swarm.memberBySession(context?.sessionID)?.name ?? "lead"
           const seq = await swarm.post(agent, text)
           return { content: `posted as ${agent} (#${seq})` }
         },
-      })
+      } as any)
 
       editor.add({
         name: "swarm_status",
@@ -1083,25 +1488,22 @@ export default Plugin.define({
           const swarm = ownedSwarm(context) ?? (await getSwarm(context.sessionID))
           return { content: swarm.status(), metadata: { head: swarm.head(), swarm: swarm.key } }
         },
-      })
+      } as any)
 
       editor.add({
         name: "swarm_ui",
         description:
-          "Open this session's live Swarm dashboard in Chrome as a local web page: hive graph, member cards and the shared board, auto-refreshing every 2s.",
+          "Open this session's live Swarm dashboard in Chrome as a local web page: hive graph, member cards with live activity, runs and the shared board, pushed live.",
         options: { codemode: false },
         input: { type: "object", properties: {}, additionalProperties: false },
         execute: async (_input: any, context: any) => {
-          const swarm = await getSwarm(context.sessionID)
-          const port = await swarm.ensureUi()
-          const url = `http://127.0.0.1:${port}/`
-          const opened = launchBrowser(url)
+          const { swarm, port, url, opened } = await openUi(context.sessionID)
           return {
             content: opened ? `Swarm UI opened in Chrome → ${url}` : `Swarm UI is live → ${url} (open it manually)`,
             metadata: { url, port, opened, swarm: swarm.key },
           }
         },
-      })
+      } as any)
 
       editor.add({
         name: "swarm_view",
@@ -1113,7 +1515,7 @@ export default Plugin.define({
           const swarm = await getSwarm(context.sessionID)
           return { content: await swarm.dashboard() }
         },
-      })
+      } as any)
 
       editor.add({
         name: "swarm_kill",
@@ -1132,19 +1534,22 @@ export default Plugin.define({
           const wanted: string[] = Array.isArray(input?.names) ? input.names.map(String) : []
           return { content: await swarm.kill(wanted) }
         },
-      })
+      } as any)
     })
 
     await ctx.command.transform((editor) => {
       editor.add({
         name: "swarm",
         description: "Open this session's live Swarm web UI in Chrome",
-        execute: async (input) => {
-          const swarm = await getSwarm(input.sessionID)
-          const port = await swarm.ensureUi()
-          launchBrowser(`http://127.0.0.1:${port}/`)
+        execute: async (input: any) => {
+          await openUi(input.sessionID)
         },
-      })
+      } as any)
     })
+
+    return async () => {
+      events.abort()
+      for (const swarm of swarms.values()) await swarm.closeUi().catch(() => {})
+    }
   },
 })

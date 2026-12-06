@@ -8,11 +8,23 @@
   "exports": {
     ".": "./index.ts"
   },
+  "scripts": {
+    "test": "node --test test/swarm.test.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "demo": "node test/demo.mjs"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/ash-iir/opencode-swarm.git"
   },
   "dependencies": {
     "@opencode/plugin": "^2.4.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
   }
 }
