@@ -2,3 +2,4 @@ node_modules/
 .swarm/
 *.log
 .DS_Store
+.studio-url

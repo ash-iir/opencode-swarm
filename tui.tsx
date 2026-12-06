@@ -78,7 +78,7 @@ export type HubOptions = {
 export function createHub(options: HubOptions) {
   const entries = new Map<string, Entry>()
   const seen = new Set<string>()
-  const intervals = options.intervals ?? { running: 1000, idle: 5000, none: 12000 }
+  const intervals = options.intervals ?? { running: 3000, idle: 10000, none: 20000 }
   const [tick, setTick] = createSignal({ now: Date.now(), frame: 0 })
   let ticker: ReturnType<typeof setInterval> | undefined
   let tickerFast = false
@@ -90,7 +90,7 @@ export function createHub(options: HubOptions) {
     if (ticker && fast === tickerFast) return
     if (ticker) clearInterval(ticker)
     tickerFast = fast
-    ticker = setInterval(() => setTick((t) => ({ now: Date.now(), frame: t.frame + 1 })), fast ? 120 : 1000)
+    ticker = setInterval(() => setTick((t) => ({ now: Date.now(), frame: t.frame + 1 })), fast ? 1000 : 5000)
     ;(ticker as any).unref?.()
   }
 

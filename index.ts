@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto"
 import { createServer, type Server, type ServerResponse } from "node:http"
 import { spawnSync } from "node:child_process"
 import { SwarmRpc } from "./rpc.ts"
+import { handleStudio, renderStudio, modelString, isQuotaError, type StudioSettings } from "./studio.ts"
 
 /**
  * Swarm: a lead agent that cannot edit files or run commands. It builds its own
@@ -232,7 +233,7 @@ function rolePermissions(role: Role, option: MemberPermissionOption = "inherit",
 }
 
 /** Persistent swarm settings (survive restarts and updates): ~/.config/opencode/swarm.json. */
-type SwarmSettings = { yolo?: boolean; yoloScope?: "swarm" | "all" }
+type SwarmSettings = Partial<StudioSettings>
 
 function defaultSettingsPath(): string {
   const base = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
@@ -375,6 +376,13 @@ const DESIGNS = [
   { id: "editorial-terminal", name: "Terminal", blurb: "Monospace, keyboard-first, command palette (Ctrl/Cmd+K)." },
 ] as const
 const DEFAULT_DESIGN = "mission-control"
+const PLUGIN_VERSION: string = (() => {
+  try {
+    return String(JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version ?? "")
+  } catch {
+    return ""
+  }
+})()
 const DESIGN_IDS = new Set<string>(DESIGNS.map((design) => design.id))
 
 const UI_PAGES: Map<string, string> = (() => {
@@ -567,6 +575,8 @@ type Member = {
   wave?: Wave
   slot?: { held: boolean }
   parked?: { done(row?: BoardRow): void }
+  /** Set when the member's model hit a rate limit/quota and it moved to a fallback model. */
+  fallbackModel?: string
   wakers?: string[]
   /** A permission prompt this member is waiting on (asked in its session, not answered yet). */
   permission?: { id: string; action: string; resources: string[]; since: string }
@@ -889,9 +899,13 @@ export default Plugin.define({
     /** A working member with no activity for this long is flagged as stuck. */
     const stuckMs = num(options.stuckMinutes, 10, 0.0001) * 60 * 1000
     /** Peer auto-wakes per wave, and per member per wave: the ping-pong brake. */
-    const maxAutoWakes = Math.floor(num(options.maxAutoWakes, 10))
-    const maxWakesPerMember = Math.floor(num(options.maxWakesPerMember, 3))
+    let maxAutoWakes = Math.floor(num(options.maxAutoWakes, 10))
+    let maxWakesPerMember = Math.floor(num(options.maxWakesPerMember, 3))
     const waitDefaultMs = num(options.waitSeconds, 120, 0.001) * 1000
+    /** Minimum gap between live progress updates of a running swarm_run (each one is a TUI redraw and a write). */
+    const progressMs = num(options.progressMs, 1500, 0)
+    /** Idle refresh of a running swarm_run's progress (durations, stuck flags) when nothing else changes. */
+    const progressTickMs = num(options.progressTickMs, 5000, 50)
     /** How long every running member must sit in swarm_wait before the wave counts as deadlocked. */
     const deadlockGraceMs = num(options.deadlockSeconds, 2, 0) * 1000
     const askDefaultMs = num(options.askSeconds, 300, 0.001) * 1000
@@ -914,7 +928,41 @@ export default Plugin.define({
       scope: (saved?.yoloScope ?? options.yoloScope) === "all" ? "all" : "swarm",
     }
     /** File ownership: "enforce" (default) refuses a member's edit of a file another member owns, "warn" only notes it, "off". */
-    const ownership: "enforce" | "warn" | "off" = options.ownership === "off" || options.ownership === "warn" ? options.ownership : "enforce"
+    let ownership: "enforce" | "warn" | "off" = options.ownership === "off" || options.ownership === "warn" ? options.ownership : "enforce"
+    const ownershipAtStart = ownership
+
+    // Studio settings: everything the web studio can change, saved next to the YOLO switch.
+    // A saved value beats the plugin option; the plugin option is the default.
+    const studioToken = randomUUID()
+    const settings: StudioSettings = {
+      yolo: yolo.on,
+      yoloScope: yolo.scope,
+      memberModel: typeof saved?.memberModel === "string" ? saved.memberModel : typeof options.memberModel === "string" ? options.memberModel : "lead",
+      roleModels: { ...(options.roleModels && typeof options.roleModels === "object" ? options.roleModels : {}), ...(saved?.roleModels ?? {}) },
+      fallbackModels: Array.isArray(saved?.fallbackModels) ? saved.fallbackModels : Array.isArray(options.fallbackModels) ? options.fallbackModels : [],
+      ownership: (saved?.ownership as any) ?? ownership,
+      maxAutoWakes: typeof saved?.maxAutoWakes === "number" ? saved.maxAutoWakes : maxAutoWakes,
+      maxWakesPerMember: typeof saved?.maxWakesPerMember === "number" ? saved.maxWakesPerMember : maxWakesPerMember,
+      projectsRoot: typeof saved?.projectsRoot === "string" ? saved.projectsRoot : typeof options.projectsRoot === "string" ? options.projectsRoot : dirname(ctx.location.directory),
+      projects: Array.isArray(saved?.projects) ? saved.projects : [],
+      theme: saved?.theme === "light" || saved?.theme === "dark" ? saved.theme : "auto",
+    }
+    ownership = settings.ownership
+    maxAutoWakes = settings.maxAutoWakes
+    maxWakesPerMember = settings.maxWakesPerMember
+    /** Filled in once setYolo exists (it needs the swarm maps). */
+    const studioSettingsApi: { update: (patch: Partial<StudioSettings>) => Promise<StudioSettings> } = { update: async () => ({ ...settings }) }
+
+    /** The model a member runs on: its own override, else its role's, else the member default. */
+    function memberModelFor(member: { model?: string; role: string; fallbackModel?: string }, leadModel?: string): string | undefined {
+      if (member.fallbackModel) return member.fallbackModel
+      if (member.model) return member.model
+      const role = settings.roleModels?.[member.role]
+      if (role) return role
+      if (settings.memberModel === "lead") return leadModel
+      if (settings.memberModel && settings.memberModel !== "default") return settings.memberModel
+      return undefined
+    }
 
     const root = ctx.location.directory
     const swarmRoot = join(root, ".swarm")
@@ -1426,6 +1474,37 @@ export default Plugin.define({
             const url = new URL(request.url ?? "/", "http://127.0.0.1")
             const path = url.pathname
             try {
+              if (path.startsWith("/api/studio/")) {
+                await handleStudio(request, response, url, {
+                  ctx,
+                  token: studioToken,
+                  leadSessionID: key,
+                  directory: root,
+                  version: PLUGIN_VERSION,
+                  settings: () => ({ ...settings, yolo: yolo.on, yoloScope: yolo.scope }),
+                  updateSettings: (patch) => studioSettingsApi.update(patch),
+                  swarmRole(sessionID) {
+                    if (swarms.has(safeKey(sessionID))) return { kind: "lead" }
+                    const owner = sessionOwner.get(sessionID)
+                    const member = owner?.memberBySession(sessionID)
+                    return member ? { kind: "member", name: member.name } : undefined
+                  },
+                })
+                return
+              }
+              if ((path === "/" && !url.searchParams.get("ui")) || path === "/studio") {
+                const page = renderStudio(studioToken, new URL("./ui/", import.meta.url))
+                if (page) {
+                  response.writeHead(200, {
+                    "content-type": "text/html; charset=utf-8",
+                    "cache-control": "no-store",
+                    "x-content-type-options": "nosniff",
+                    "referrer-policy": "no-referrer",
+                  })
+                  response.end(page)
+                  return
+                }
+              }
               if (path === "/api/state") {
                 json(response, 200, await buildState())
                 return
@@ -1479,7 +1558,7 @@ export default Plugin.define({
                 void push()
                 return
               }
-              if (path === "/" || path === "/index.html" || path === "/designs") {
+              if (path === "/" || path === "/index.html" || path === "/designs" || path === "/classic") {
                 const design = pickDesign(url.searchParams.get("ui"), request.headers.cookie, defaultDesign)
                 const headers: Record<string, string> = {
                   "content-type": "text/html; charset=utf-8",
@@ -1541,6 +1620,12 @@ export default Plugin.define({
 
       // --- members ----------------------------------------------------------
       async function registerMember(member: Member) {
+        let leadModel: string | undefined
+        if (settings.memberModel === "lead" && !member.model && !settings.roleModels?.[member.role]) {
+          try {
+            leadModel = modelString(((await ctx.session.get({ sessionID: key } as any)) as any)?.model)
+          } catch {}
+        }
         const previous = registrations.get(member.agentID)
         if (previous) await previous.dispose().catch(() => {})
         const registration = await ctx.agent.transform((editor) => {
@@ -1551,7 +1636,8 @@ export default Plugin.define({
             agent.hidden = true
             agent.system = memberSystem(member.role)
             agent.permissions = rolePermissions(member.role, memberPermission, yolo.on)
-            const model = member.model ? parseModel(member.model) : undefined
+            const chosen = memberModelFor(member as any, leadModel)
+            const model = chosen ? parseModel(chosen) : undefined
             if (model) agent.model = model as any
           })
         })
@@ -1689,7 +1775,7 @@ export default Plugin.define({
           changed() {
             touch()
             if (!progress || wave.closed) return
-            const wait = 250 - (Date.now() - lastEmit)
+            const wait = progressMs - (Date.now() - lastEmit)
             if (wait <= 0) return emit()
             if (!trailing) trailing = setTimeout(emit, wait)
           },
@@ -1717,7 +1803,7 @@ export default Plugin.define({
         activeWaves.add(wave)
         if (progress) {
           // Keeps durations and stuck flags moving in the TUI while nothing else changes.
-          ticker = setInterval(emit, 1000)
+          ticker = setInterval(emit, progressTickMs)
           ticker.unref?.()
         }
         const signal = hooks?.signal
@@ -2003,12 +2089,30 @@ export default Plugin.define({
             void saveRoster()
             wave.changed()
             let text = typeof spec.prompt === "function" ? spec.prompt() : spec.prompt
+            const triedModels = new Set<string>()
             for (;;) {
               let failure: string | undefined
               try {
                 await runTurn(member, text, wave.parentID)
               } catch (error: any) {
                 failure = wave.aborted ? "stopped by the user" : String(error?.message ?? error)
+              }
+              // Rate limit / quota: move to the next fallback model and run the turn again (free retry).
+              if (failure !== undefined && !wave.aborted && isQuotaError(failure)) {
+                for (const model of [member.fallbackModel, member.model]) if (model) triedModels.add(model)
+                const next = settings.fallbackModels.find((model) => !triedModels.has(model))
+                if (next) {
+                  triedModels.add(next)
+                  const from = member.fallbackModel ?? member.model ?? "its model"
+                  member.fallbackModel = next
+                  await registerMember(member).catch(() => {})
+                  const ref = parseModel(next)
+                  if (ref && member.sessionID) await Promise.resolve((ctx.session as any).switchModel?.({ sessionID: member.sessionID, model: ref })).catch(() => {})
+                  appendRow(member.name, `⇄ ${from} hit a limit (${oneLine(failure, 80)}); switched to ${next}`, { to: "lead", kind: "system" })
+                  member.activity = { text: `switched model → ${next}`, time: new Date().toISOString() }
+                  wave.changed()
+                  continue
+                }
               }
               if (failure === undefined) {
                 const messages = await ctx.session.context({ sessionID: member.sessionID } as any).catch(() => [])
@@ -2965,13 +3069,13 @@ export default Plugin.define({
         const lastSent = new Map<string, number>()
         const queued = new Map<string, any>()
         announce = (key, version) => {
-          // At most ~4 pushes per second per swarm; the last change always goes out.
+          // At most one push per second per swarm (phones redraw the whole terminal); the last change always goes out.
           const send = () => {
             queued.delete(key)
             lastSent.set(key, Date.now())
             void Promise.resolve(registration.events.emit("changed", { session: key, version })).catch(() => {})
           }
-          const wait = 250 - (Date.now() - (lastSent.get(key) ?? 0))
+          const wait = 1000 - (Date.now() - (lastSent.get(key) ?? 0))
           if (wait <= 0) return send()
           if (!queued.has(key)) {
             const timer = setTimeout(send, wait)
@@ -3454,6 +3558,8 @@ export default Plugin.define({
     async function setYolo(on: boolean, scope?: "swarm" | "all"): Promise<string> {
       yolo.on = on
       if (scope) yolo.scope = scope
+      settings.yolo = yolo.on
+      settings.yoloScope = yolo.scope
       let saved = true
       try {
         writeSettings(settingsFile, { yolo: yolo.on, yoloScope: yolo.scope })
@@ -3478,6 +3584,31 @@ export default Plugin.define({
         : `YOLO is OFF: permissions follow opencode.json again.${saved ? ` Saved in ${settingsFile}.` : ""}`
     }
 
+    /** Applies a studio settings patch: saves it, then updates the live swarm (agents, caps, YOLO). */
+    async function updateSettings(patch: Partial<StudioSettings>): Promise<StudioSettings> {
+      const yoloChanged = (patch.yolo !== undefined && patch.yolo !== yolo.on) || (patch.yoloScope !== undefined && patch.yoloScope !== yolo.scope)
+      const modelsChanged = patch.memberModel !== undefined || patch.roleModels !== undefined
+      Object.assign(settings, patch)
+      ownership = settings.ownership
+      maxAutoWakes = settings.maxAutoWakes
+      maxWakesPerMember = settings.maxWakesPerMember
+      if (yoloChanged) await setYolo(settings.yolo, settings.yoloScope)
+      else {
+        try {
+          writeSettings(settingsFile, { ...settings })
+        } catch {}
+      }
+      if (yoloChanged) {
+        try {
+          writeSettings(settingsFile, { ...settings })
+        } catch {}
+      }
+      if (modelsChanged && !yoloChanged) for (const swarm of swarms.values()) await swarm.refreshAgents().catch(() => {})
+      for (const swarm of swarms.values()) swarm.touch()
+      return { ...settings }
+    }
+    studioSettingsApi.update = updateSettings
+
     // The real switch: an "ask" becomes "allow" before OpenCode ever shows a prompt.
     let yoloHook: { dispose(): Promise<void> } | undefined
     try {
@@ -3493,9 +3624,10 @@ export default Plugin.define({
 
     // Ownership guard: a member may edit only its own files when another member owns the path.
     let ownershipHook: { dispose(): Promise<void> } | undefined
-    if (ownership !== "off" && typeof (ctx.tool as any)?.hook === "function") {
+    if (ownershipAtStart !== "off" && typeof (ctx.tool as any)?.hook === "function") {
       try {
         ownershipHook = await (ctx.tool as any).hook("execute.before", (event: any) => {
+          if (ownership === "off") return
           const caller = callerOf({ agent: event?.agent, sessionID: event?.sessionID })
           const member = caller?.member
           if (!caller || !member) return

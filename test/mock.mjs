@@ -165,7 +165,7 @@ export function makeContext(directory, { options = {}, behaviour } = {}) {
     session: {
       async create(input) {
         const id = `ses_${++seq}`
-        sessions.set(id, { id, ...input, messages: [], pending: undefined })
+        sessions.set(id, { id, ...input, created: Date.now(), messages: [], pending: undefined })
         log.created.push(id)
         return { id }
       },
@@ -233,6 +233,51 @@ export function makeContext(directory, { options = {}, behaviour } = {}) {
       },
       async context({ sessionID }) {
         return sessions.get(sessionID)?.messages ?? []
+      },
+      async list(input = {}) {
+        let data = [...sessions.values()].map((s) => ({
+          id: s.id,
+          title: s.title ?? s.id,
+          parentID: s.parentID,
+          location: s.location ?? { directory },
+          model: s.model,
+          agent: s.agent,
+          time: { created: s.created ?? 0, updated: s.updated ?? s.created ?? 0 },
+          archived: !!s.archived,
+        }))
+        if (input.directory) data = data.filter((s) => s.location.directory === input.directory)
+        if (input.search) data = data.filter((s) => s.title.toLowerCase().includes(String(input.search).toLowerCase()))
+        data.sort((a, b) => b.time.updated - a.time.updated)
+        return { data: data.slice(0, input.limit ?? 100), cursor: {} }
+      },
+      async update({ sessionID, ...rest }) {
+        const s = sessions.get(sessionID)
+        if (!s) throw new Error("session not found")
+        Object.assign(s, rest)
+        log.updated = [...(log.updated ?? []), { sessionID, ...rest }]
+      },
+      async switchModel({ sessionID, model }) {
+        const s = sessions.get(sessionID)
+        if (s) s.model = model
+        log.switched = [...(log.switched ?? []), { sessionID, model }]
+      },
+      async active() {
+        return Object.fromEntries([...busy].map((id) => [id, { type: "running" }]))
+      },
+    },
+    model: {
+      async list() {
+        return {
+          location: { directory },
+          data: [
+            { id: "claude-sonnet-5", providerID: "anthropic", name: "Claude Sonnet 5" },
+            { id: "gpt-6", providerID: "openai", name: "GPT-6" },
+            { id: "deepseek-v4.1-flash", providerID: "deepseek", name: "DeepSeek V4.1 Flash" },
+          ],
+        }
+      },
+      async default() {
+        return { location: { directory }, data: { id: "deepseek-v4.1-flash", providerID: "deepseek", name: "DeepSeek V4.1 Flash" } }
       },
     },
   }

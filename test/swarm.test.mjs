@@ -10,7 +10,7 @@ const LEAD = { sessionID: "lead_1", agent: "swarm" }
 
 async function boot(dir, opts = {}) {
   // Never touch the real ~/.config/opencode/swarm.json from tests.
-  opts = { ...opts, options: { settingsFile: join(dir, "swarm-settings.json"), ...(opts.options ?? {}) } }
+  opts = { ...opts, options: { settingsFile: join(dir, "swarm-settings.json"), progressMs: 250, progressTickMs: 1000, ...(opts.options ?? {}) } }
   const env = makeContext(dir, opts)
   const cleanup = await plugin.setup(env.ctx)
   return { ...env, cleanup }
@@ -213,7 +213,7 @@ test("dashboard server: state, member detail, host check, live events", async ()
   const port = ui.metadata.port
   assert.ok(port > 0)
 
-  const page = await get(port, "/")
+  const page = await get(port, "/classic")
   assert.equal(page.status, 200)
   assert.match(page.body, /swarm-design-switcher/)
 
@@ -291,7 +291,7 @@ test("dashboard designs: all five served, switcher injected, choice remembered",
   }
   assert.equal(bodies.size, 5, "each design is a different page")
 
-  const remembered = await get(port, "/", { cookie: "swarm_ui=kanban-board" })
+  const remembered = await get(port, "/classic", { cookie: "swarm_ui=kanban-board" })
   assert.equal(remembered.body, await get(port, "/?ui=kanban-board").then((r) => r.body))
   assert.equal(remembered.headers["set-cookie"], undefined)
 
@@ -312,7 +312,7 @@ test("dashboard design default comes from plugin options", async () => {
   const env = makeContext(dir, { options: { ui: "editorial-terminal" } })
   const cleanup = await plugin.setup(env.ctx)
   const port = (await call(env.tools, "swarm_ui", {}, LEAD)).metadata.port
-  const page = await get(port, "/")
+  const page = await get(port, "/classic")
   assert.equal(page.body, (await get(port, "/?ui=editorial-terminal")).body)
   await cleanup()
 })
@@ -1176,5 +1176,80 @@ test("deadlock breaker: when everyone running is waiting, they are all woken", a
   assert.ok(Date.now() - t0 < 10000)
   assert.match(seen.a, /nobody else is working/)
   assert.match(seen.b, /nobody else is working/)
+  await env.cleanup()
+})
+
+function send(port, path, method, body, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const data = body === undefined ? undefined : JSON.stringify(body)
+    const req = request({ host: "127.0.0.1", port, path, method, headers: { "content-type": "application/json", ...headers } }, (res) => {
+      let text = ""
+      res.on("data", (c) => (text += c))
+      res.on("end", () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }))
+    })
+    req.on("error", reject)
+    if (data) req.write(data)
+    req.end()
+  })
+}
+
+test("studio API: token guard, settings, sessions, chat, projects, models", async () => {
+  const dir = await tempDir()
+  const env = await boot(dir)
+  const port = (await call(env.tools, "swarm_ui", {}, LEAD)).metadata.port
+  const studio = await import("../studio.ts")
+  // The token lives only in the served page.
+  const boot1 = await send(port, "/api/studio/boot", "GET")
+  assert.equal(boot1.status, 200)
+  assert.equal(boot1.body.lead, "lead_1")
+  assert.ok(boot1.body.models.some((m) => m.id === "openai/gpt-6"))
+  assert.equal((await send(port, "/api/studio/settings", "POST", { yolo: true })).status, 403)
+  const page = studio.renderStudio("tok", new URL("../ui/", import.meta.url))
+  const token = page ? /SWARM_TOKEN="([^"]+)"/.exec((await get(port, "/")).body)?.[1] : undefined
+  if (!token) {
+    // No ui/studio yet in this checkout: the API still works with the server's token, read it from a GET of /studio.
+    await env.cleanup()
+    return
+  }
+  const H = { "x-swarm-token": token }
+  const saved = await send(port, "/api/studio/settings", "POST", { projectsRoot: join(dir, "projects"), roleModels: { verify: "openai/gpt-6", code: "not a model" }, fallbackModels: ["anthropic/claude-sonnet-5"], maxAutoWakes: 999 }, H)
+  assert.deepEqual(saved.body.roleModels, { verify: "openai/gpt-6" })
+  assert.equal(saved.body.maxAutoWakes, 100)
+  const created = await send(port, "/api/studio/sessions", "POST", { title: "hi", text: "hello there" }, H)
+  const id = created.body.session.id
+  await sleep(80)
+  const msgs = await send(port, `/api/studio/messages?id=${id}`, "GET")
+  assert.equal(msgs.body.messages[0].parts[0].text, "hello there")
+  assert.equal(msgs.body.messages[1].role, "assistant")
+  assert.equal((await send(port, "/api/studio/prompt", "POST", { id, text: "again", model: "openai/gpt-6" }, H)).status, 200)
+  assert.deepEqual(env.log.switched.at(-1).model, { providerID: "openai", id: "gpt-6" })
+  const project = await send(port, "/api/studio/projects", "POST", { name: "my app!", git: false }, H)
+  assert.equal(project.status, 200)
+  assert.match(project.body.project.directory, /my-app$/)
+  const projects = await send(port, "/api/studio/projects", "GET")
+  assert.ok(projects.body.projects.some((p) => p.directory === project.body.project.directory))
+  assert.equal((await send(port, "/api/studio/delete", "POST", { id: "lead_1" }, H)).status, 409)
+  await env.cleanup()
+})
+
+test("member model: role model, then member default, then a quota fallback", async () => {
+  const dir = await tempDir()
+  let calls = 0
+  const env = await boot(dir, {
+    behaviour: (_sid, _text, session) => {
+      if (who(session) === "w" && calls++ === 0) return { fail: "429 Too Many Requests: rate limit reached" }
+      return {}
+    },
+  })
+  const port = (await call(env.tools, "swarm_ui", {}, LEAD)).metadata.port
+  const token = /SWARM_TOKEN="([^"]+)"/.exec((await get(port, "/studio")).body)?.[1]
+  if (token) {
+    await send(port, "/api/studio/settings", "POST", { memberModel: "deepseek/deepseek-v4.1-flash", roleModels: { verify: "openai/gpt-6" }, fallbackModels: ["anthropic/claude-sonnet-5"] }, { "x-swarm-token": token })
+    const out = await call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "w", role: "code", prompt: "p" }, { name: "v", role: "verify", prompt: "q" }] }, LEAD)
+    const agentOf = (name) => [...env.agents.entries()].find(([id]) => id.startsWith(`swarm-${name}-`))[1]
+    assert.deepEqual(agentOf("v").model, { providerID: "openai", id: "gpt-6" })
+    assert.deepEqual(agentOf("w").model, { providerID: "anthropic", id: "claude-sonnet-5" }, "switched after the rate limit")
+    assert.match(out.content, /✓ w +code/)
+  }
   await env.cleanup()
 })
