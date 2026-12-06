@@ -1138,3 +1138,43 @@ async function getSwarmState(env) {
   const handlers = [...env.rpc.handlers.values()][0]
   return handlers.state({ sessionID: "lead_1" })
 }
+
+test("a verifier waiting in the same wave gets the author's finish report (no endless wait)", async () => {
+  const dir = await tempDir()
+  const seen = {}
+  const env = await boot(dir, {
+    behaviour: (_sid, _text, session) => {
+      if (who(session) === "checker") {
+        return { during: async (me) => void (seen.wait = (await call(env.tools, "swarm_wait", { timeout: 20 }, me)).content) }
+      }
+      if (who(session) === "scaffold") return { delay: 150 }
+      return {}
+    },
+  })
+  const t0 = Date.now()
+  await call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "scaffold", role: "code", prompt: "build it" }, { name: "checker", role: "verify", prompt: "check scaffold" }] }, LEAD)
+  assert.ok(Date.now() - t0 < 10000, "the wave did not hang on the verifier's wait")
+  assert.match(seen.wait, /scaffold/)
+  await env.cleanup()
+})
+
+test("deadlock breaker: when everyone running is waiting, they are all woken", async () => {
+  const dir = await tempDir()
+  const seen = {}
+  const env = await boot(dir, {
+    options: { deadlockSeconds: 0.05 },
+    behaviour: (_sid, _text, session) => {
+      const name = who(session)
+      if (name === "a" || name === "b") {
+        return { during: async (me) => void (seen[name] = (await call(env.tools, "swarm_wait", { timeout: 20 }, me)).content) }
+      }
+      return {}
+    },
+  })
+  const t0 = Date.now()
+  await call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "a", role: "research", prompt: "p" }, { name: "b", role: "research", prompt: "q" }] }, LEAD)
+  assert.ok(Date.now() - t0 < 10000)
+  assert.match(seen.a, /nobody else is working/)
+  assert.match(seen.b, /nobody else is working/)
+  await env.cleanup()
+})

@@ -65,7 +65,7 @@ You never edit project files. You report and the author fixes; a verifier that f
 For every piece you are asked to check: read the diff (git diff), run the real checks (tests, typecheck, build, the command a user would run) and try the change the way a user would.
 Confirm existing tests were not weakened or deleted, and that the change stays inside the files its author owns.
 Every verdict carries evidence: the exact commands you ran and the relevant lines of their output. "Looks fine" without a command is not a verdict.
-If nothing is ready yet, swarm_wait until an author posts "[ready]" for you; do not guess at half-finished work.
+If an author is still working, swarm_wait until it posts "[ready]" for you (its finish report reaches you too). If the work you check is already on disk, or its author has finished, check it now: never wait for a post from someone who is not working.
 Send defects straight to the author by @name ("@author [fix] ..."), one post per author, each defect with file:line, what is wrong and how to reproduce it. Post "@author [pass]" when it is right. Re-check when the author says it is fixed.
 Return: VERDICT: PASS or VERDICT: FAIL per piece, the commands with their results, and remaining risk.`,
 
@@ -892,6 +892,8 @@ export default Plugin.define({
     const maxAutoWakes = Math.floor(num(options.maxAutoWakes, 10))
     const maxWakesPerMember = Math.floor(num(options.maxWakesPerMember, 3))
     const waitDefaultMs = num(options.waitSeconds, 120, 0.001) * 1000
+    /** How long every running member must sit in swarm_wait before the wave counts as deadlocked. */
+    const deadlockGraceMs = num(options.deadlockSeconds, 2, 0) * 1000
     const askDefaultMs = num(options.askSeconds, 300, 0.001) * 1000
     /** Report characters per member in the lead's output, and the total budget per wave. */
     const reportChars = Math.floor(num(options.reportChars, 1500, 200))
@@ -1132,6 +1134,34 @@ export default Plugin.define({
       }
 
       /** Does this row ask for this member's attention (per its wake mode)? */
+      /** Running members a finished member's report should reach: verifiers of an author, and anyone parked on it. */
+      function watchersOf(member: Member): string[] {
+        const author = member.role === "code" || member.role === "docs" || member.role === "test"
+        return [...members.values()]
+          .filter((m) => m.name !== member.name && m.status === "working" && (!member.wave || m.wave === member.wave))
+          .filter((m) => (author && (m.role === "verify" || m.role === "review")) || (!!m.parked && m.waitingFor === `@${member.name}`))
+          .map((m) => m.name)
+      }
+
+      /**
+       * Deadlock breaker: when every member still running in a wave is parked in swarm_wait/ask,
+       * nobody can post, so every wait would run to its timeout (and get re-issued). Wake them all.
+       */
+      const deadlockBreaks = new WeakMap<object, number>()
+      function breakDeadlock(wave: any) {
+        const running = [...members.values()].filter((m) => m.status === "working" && (!wave || m.wave === wave))
+        if (running.length === 0 || running.some((m) => !m.parked)) return
+        const key = wave ?? members
+        const count = deadlockBreaks.get(key) ?? 0
+        if (count >= 3) return
+        deadlockBreaks.set(key, count + 1)
+        appendRow(
+          "lead",
+          `${running.map((m) => `@${m.name}`).join(" ")} everyone still running is waiting and nobody else is working, so no post is coming. Stop waiting: do your part now with what exists (read the files and the board, run the checks), then end with a RESULT line.`,
+          { mentions: running.map((m) => m.name), kind: "system" },
+        )
+      }
+
       function relevantTo(row: BoardRow, member: Member): boolean {
         if (row.agent === member.name) return false
         return mentionsMember(row, member.name) || member.wakeMode === "any"
@@ -2035,7 +2065,13 @@ export default Plugin.define({
             track.endedAt = Date.now()
             track.summary = summary
             track.retries = retries
-            appendRow(member.name, endRowText(kind, outcome, summary, report), wakers.length ? { mentions: wakers, kind: "report" } : { to: "lead", kind: "report" })
+            // A finish report also reaches the verifiers still running in this wave (an author's work is
+            // ready to check) and anyone parked waiting on this member, so nobody waits for a post that
+            // will never come.
+            const watchers = watchersOf(member)
+            const notify = [...new Set([...wakers, ...watchers])]
+            appendRow(member.name, endRowText(kind, outcome, summary, report), notify.length ? { mentions: notify, kind: "report" } : { to: "lead", kind: "report" })
+            breakDeadlock(member.wave)
             await saveRoster()
             wave.changed()
             return {
@@ -2197,6 +2233,10 @@ export default Plugin.define({
             waiters.add(waiter)
             member.parked = waiter
             timer = setTimeout(() => waiter.done(undefined), Math.max(1, ms))
+            // Give a just-woken peer a moment to start before calling it a deadlock.
+            setTimeout(() => {
+              if (waiters.has(waiter)) breakDeadlock(member.wave)
+            }, deadlockGraceMs)
             if (signal?.aborted || member.wave?.aborted) waiter.done(undefined)
             else signal?.addEventListener("abort", onAbort, { once: true })
           })
