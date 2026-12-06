@@ -74,6 +74,7 @@ Options: `SWARM_SET_DEFAULT=0` keeps your current default agent,
 | `swarm_ui` | lead | Open the live web dashboard in Chrome (`/swarm`). |
 | `swarm_view` | lead | Plain-text dashboard. |
 | `swarm_kill` | lead | Delete a member's conversation and unregister it. |
+| `swarm_yolo` | lead | YOLO mode on/off (`scope: swarm | all`), saved for good. Same as `/yolo`. |
 
 `swarm_run` tasks take `name`, `role`, `prompt`, and optionally:
 
@@ -122,6 +123,26 @@ Members coordinate on the board:
 `research`, `code`, `test`, `review`, `verify`, `docs` — each with its own instructions.
 `verify` runs checks (shell) but can never edit; the lead adds one per two to four authors.
 Optional per-member model override: `provider/model` or `provider/model#variant`.
+
+## YOLO mode (no permission prompts)
+
+Type `/yolo` once (or tell the lead "yolo on"). From then on the swarm never asks:
+every permission that would prompt is allowed before OpenCode shows it, members run
+shell, read system paths and edit on their own, and any prompt that still slips
+through is answered automatically. The switch is saved in
+`~/.config/opencode/swarm.json`, so it stays on after restarts and plugin updates
+until you turn it off.
+
+| Command | Effect |
+| --- | --- |
+| `/yolo` | Toggle |
+| `/yolo on` / `/yolo off` | Turn on / off (saved) |
+| `/yolo all` | On for **every** OpenCode session, not only the swarm |
+
+Explicit `deny` rules still apply, and read-only roles (`research`, `review`,
+`verify`) still never edit. The TUI strip shows `⚡yolo` while it is on. The lead tool is
+`swarm_yolo { on, scope }`; plugin options `yolo` / `yoloScope` set the default when no
+saved setting exists, `settingsFile` moves the file.
 
 ## Member permissions
 
@@ -196,6 +217,8 @@ Plugin options:
 | `retries` | 1 | Continue-turns for a member that ends without DONE. `0` disables. |
 | `stuckMinutes` | 10 | A working member with no activity for this long is flagged stuck. |
 | `maxAutoWakes` / `maxWakesPerMember` | 10 / 3 | Peer auto-wake caps per wave. |
+| `yolo` / `yoloScope` | false / `"swarm"` | Default YOLO state when `swarm.json` has none (see [YOLO mode](#yolo-mode-no-permission-prompts)). |
+| `settingsFile` | `~/.config/opencode/swarm.json` | Where the YOLO switch is saved. |
 | `ownership` | `"enforce"` | `enforce` refuses a member's edit of a file another member owns, `warn` only shows it as the member's activity, `off` disables the guard. |
 | `waitSeconds` / `askSeconds` | 120 / 300 | Default `swarm_wait` / `swarm_ask` timeouts (capped at `timeoutMs`). |
 | `reportChars` / `outputChars` | 1500 / 9000 | Report characters per member, and per wave, in the lead's tool output. |

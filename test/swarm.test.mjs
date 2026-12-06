@@ -9,6 +9,8 @@ import { makeContext, tempDir, call, sleep } from "./mock.mjs"
 const LEAD = { sessionID: "lead_1", agent: "swarm" }
 
 async function boot(dir, opts = {}) {
+  // Never touch the real ~/.config/opencode/swarm.json from tests.
+  opts = { ...opts, options: { settingsFile: join(dir, "swarm-settings.json"), ...(opts.options ?? {}) } }
   const env = makeContext(dir, opts)
   const cleanup = await plugin.setup(env.ctx)
   return { ...env, cleanup }
@@ -1087,3 +1089,52 @@ test("verify role: never edits, may run checks, and is told to hand back defects
   assert.match(promptsFor(env.log, "mason")[0].text, /@vera \[ready\]/)
   await env.cleanup()
 })
+
+test("YOLO: one switch, saved for good, no prompts for the swarm", async () => {
+  const dir = await tempDir()
+  const settingsFile = join(dir, "cfg", "swarm.json")
+  const env = await boot(dir, { options: { settingsFile } })
+  await call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "pulse", role: "research", prompt: "check the phone" }] }, LEAD)
+  const agentOf = () => [...env.agents.entries()].find(([id]) => id.startsWith("swarm-pulse-"))
+  const memberSession = env.log.created[0]
+  assert.equal(await env.evaluate({ sessionID: memberSession, agent: agentOf()[0], action: "shell", resources: ["uptime"], effect: "ask" }), "ask")
+  assert.ok(!agentOf()[1].permissions.some((r) => r.action === "*" && r.effect === "allow"))
+
+  const out = await call(env.tools, "swarm_yolo", { on: true }, LEAD)
+  assert.match(out.content, /YOLO is ON/)
+  assert.deepEqual(JSON.parse(await readFile(settingsFile, "utf8")), { yolo: true, yoloScope: "swarm" })
+  const perms = agentOf()[1].permissions
+  const star = perms.findIndex((r) => r.action === "*" && r.resource === "*" && r.effect === "allow")
+  const editDeny = perms.findIndex((r) => r.action === "edit" && r.effect === "deny")
+  assert.ok(star >= 0, "members allow everything")
+  assert.ok(editDeny > star, "a read-only role still never edits")
+  assert.equal(await env.evaluate({ sessionID: memberSession, agent: agentOf()[0], action: "shell", resources: ["uptime"], effect: "ask" }), "allow")
+  assert.equal(await env.evaluate({ sessionID: "lead_1", agent: "swarm", action: "read", resources: [".env"], effect: "ask" }), "allow")
+  assert.equal(await env.evaluate({ sessionID: "other", agent: "build", action: "shell", resources: ["rm"], effect: "ask" }), "ask", "scope swarm leaves other sessions alone")
+  assert.equal(await env.evaluate({ sessionID: memberSession, agent: agentOf()[0], action: "shell", resources: ["x"], effect: "deny" }), "deny", "explicit denies stay")
+
+  // A prompt that slipped through is answered at once.
+  env.bus.emit({ type: "permission.asked", data: { sessionID: memberSession, id: "per_1", action: "shell", resources: ["ip addr"] } })
+  await sleep(30)
+  assert.deepEqual(env.replies.at(-1), { sessionID: memberSession, requestID: "per_1", decision: "once" })
+  const state = await (await getSwarmState(env))
+  assert.equal(state.yolo, "swarm")
+  await env.cleanup()
+
+  // After a restart it is still on.
+  const again = await boot(dir, { options: { settingsFile } })
+  assert.equal(await again.evaluate({ sessionID: "lead_1", agent: "swarm", action: "read", resources: [".env"], effect: "ask" }), "allow")
+  // /yolo off turns it off and saves that too.
+  await again.commands.get("yolo").execute({ sessionID: "lead_1", prompt: { text: "off" } })
+  assert.equal(JSON.parse(await readFile(settingsFile, "utf8")).yolo, false)
+  assert.equal(await again.evaluate({ sessionID: "lead_1", agent: "swarm", action: "read", resources: [".env"], effect: "ask" }), "ask")
+  // /yolo all covers every session.
+  await again.commands.get("yolo").execute({ sessionID: "lead_1", prompt: { text: "all" } })
+  assert.equal(await again.evaluate({ sessionID: "other", agent: "build", action: "shell", resources: ["ls"], effect: "ask" }), "allow")
+  await again.cleanup()
+})
+
+async function getSwarmState(env) {
+  const handlers = [...env.rpc.handlers.values()][0]
+  return handlers.state({ sessionID: "lead_1" })
+}

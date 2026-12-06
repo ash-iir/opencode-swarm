@@ -67,6 +67,8 @@ export type SwarmState = {
   attention?: Array<{ id: string; kind: string; member: string; text: string }>
   board?: Array<{ seq: number; agent: string; text: string; time: string; to?: string | null; mentions?: string[]; kind?: string | null }>
   tokens?: { input: number; output: number }
+  /** "swarm" | "all" when YOLO mode (no permission prompts) is on. */
+  yolo?: string | null
 }
 
 export const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
@@ -252,6 +254,7 @@ export function stripLines(state: SwarmState | undefined, opts: StripOptions): L
     const start = waveStart(state)
     const head: Line = [seg(`${SPINNER[opts.frame % SPINNER.length]} `, "accent"), seg("⬢ swarm", "bold"), sep(), seg(`${done}/${tracks.length} done`, done === tracks.length ? "success" : "base")]
     if (needs) head.push(sep(), seg(`⚠ ${needs} need${needs === 1 ? "s" : ""} you`, "warning"))
+    if (state.yolo) head.push(sep(), seg("⚡yolo", "warning"))
     if (stuck) head.push(sep(), seg(`${stuck} stuck`, "warning"))
     if (bad) head.push(sep(), seg(`${bad} failed`, "error"))
     head.push(sep(), seg(clock(start === undefined ? undefined : opts.now - start), "muted"))
@@ -290,6 +293,7 @@ export function stripLines(state: SwarmState | undefined, opts: StripOptions): L
   const line: Line = [seg("⬢ swarm", "bold"), sep(), seg(`${state.members.length} member${state.members.length === 1 ? "" : "s"}`, "muted")]
   const needs = (counts.get("needs-user") ?? 0) + (counts.get("permission") ?? 0)
   if (needs) line.push(sep(), seg(`⚠ ${needs} need${needs === 1 ? "s" : ""} you`, "warning"))
+  if (state.yolo) line.push(sep(), seg("⚡yolo", "warning"))
   const tally: Line = []
   for (const key of ["done", "blocked", "failed", "unverified"]) {
     const n = counts.get(key)

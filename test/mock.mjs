@@ -78,6 +78,8 @@ export function makeContext(directory, { options = {}, behaviour } = {}) {
 
   const rpc = { definitions: [], handlers: new Map(), emitted: [] }
   const hooks = []
+  const permissionHooks = []
+  const replies = []
   const ctx = {
     options,
     rpc: {
@@ -137,6 +139,20 @@ export function makeContext(directory, { options = {}, behaviour } = {}) {
       },
     },
     event: { subscribe: (opts) => bus.subscribe(opts) },
+    permission: {
+      async hook(name, callback) {
+        const entry = { name, callback }
+        permissionHooks.push(entry)
+        return {
+          async dispose() {
+            permissionHooks.splice(permissionHooks.indexOf(entry), 1)
+          },
+        }
+      },
+      async reply(input) {
+        replies.push(input)
+      },
+    },
     experimental: {
       push: {
         async send(notification) {
@@ -224,7 +240,13 @@ export function makeContext(directory, { options = {}, behaviour } = {}) {
   async function beforeTool(event) {
     for (const entry of hooks) if (entry.name === "execute.before") await entry.callback(event)
   }
-  return { ctx, agents, tools, commands, sessions, log, bus, rpc, beforeTool }
+  /** Runs permission "evaluate" hooks like OpenCode does; returns the final effect. */
+  async function evaluate(event) {
+    const e = { ...event }
+    for (const entry of permissionHooks) if (entry.name === "evaluate") await entry.callback(e)
+    return e.effect
+  }
+  return { ctx, agents, tools, commands, sessions, log, bus, rpc, beforeTool, evaluate, replies }
 }
 
 export async function call(tools, name, input, context) {

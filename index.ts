@@ -1,7 +1,8 @@
 import { Plugin } from "@opencode/plugin"
 import { mkdir, writeFile, readFile, appendFile, readdir, rename } from "node:fs/promises"
-import { readFileSync } from "node:fs"
-import { join, basename } from "node:path"
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs"
+import { homedir } from "node:os"
+import { join, basename, dirname } from "node:path"
 import { randomUUID } from "node:crypto"
 import { createServer, type Server, type ServerResponse } from "node:http"
 import { spawnSync } from "node:child_process"
@@ -213,15 +214,44 @@ function validRules(value: any): PermissionRule[] {
  * nothing but its swarm tools and, for read-only roles, an edit deny: shell, reads outside the
  * project and everything else follow the user's own configuration, exactly like the build agent.
  */
-function rolePermissions(role: Role, option: MemberPermissionOption = "inherit"): any[] {
-  if (option === "sandbox") return sandboxPermissions(role)
+function rolePermissions(role: Role, option: MemberPermissionOption = "inherit", yolo = false): any[] {
+  // YOLO: allow everything without asking. Read-only roles still never edit (that is a deny,
+  // which never prompts), and explicit rules from the user's option still apply after it.
+  const all: PermissionRule[] = yolo ? [{ action: "*", resource: "*", effect: "allow" }] : []
+  if (option === "sandbox") {
+    if (!yolo) return sandboxPermissions(role)
+    return [...SWARM_TOOL_RULES, ...all, ...(role === "research" || role === "review" || role === "verify" ? [{ action: "edit", resource: "*", effect: "deny" }] : [])]
+  }
   const guard: PermissionRule[] = role === "research" || role === "review" || role === "verify" ? [{ action: "edit", resource: "*", effect: "deny" }] : []
   const extra = Array.isArray(option)
     ? validRules(option)
     : option && typeof option === "object"
       ? [...validRules((option as any).all), ...validRules((option as any)[role])]
       : []
-  return [...SWARM_TOOL_RULES, ...guard, ...extra]
+  return [...SWARM_TOOL_RULES, ...all, ...guard, ...extra]
+}
+
+/** Persistent swarm settings (survive restarts and updates): ~/.config/opencode/swarm.json. */
+type SwarmSettings = { yolo?: boolean; yoloScope?: "swarm" | "all" }
+
+function defaultSettingsPath(): string {
+  const base = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
+  return join(base, "opencode", "swarm.json")
+}
+
+function readSettings(path: string): SwarmSettings | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8"))
+    return raw && typeof raw === "object" ? raw : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function writeSettings(path: string, next: SwarmSettings): void {
+  const merged = { ...(readSettings(path) ?? {}), ...next }
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, `${JSON.stringify(merged, null, 2)}\n`, "utf8")
 }
 
 /** Text that says a tool was refused by OpenCode's permission system (not by the OS). */
@@ -272,6 +302,7 @@ Hard rules
 - Only when every piece is DONE and verified. If something truly cannot be done, say what, why and what was tried. Never end with open items silently and never claim success you did not verify.
 - Retire members with swarm_kill only when their work is over; an idle member costs nothing.
 - Models: every member runs on the user's model unless the user asks for another.
+- Permissions: when the user says to stop asking for permissions (yolo), call swarm_yolo { on: true }; it stays on until they turn it off.
 
 Reply style: short. Who did what, what is done and verified, what is still open, what happens next. Do not paste whole reports.`
 
@@ -647,6 +678,8 @@ type Swarm = {
   head(): number
   memberBySession(sessionID: string): Member | undefined
   touch(): void
+  /** Re-registers every member agent (after a permission mode change). */
+  refreshAgents(): Promise<void>
 }
 
 const MAX_REPORT = 60_000
@@ -871,6 +904,13 @@ export default Plugin.define({
         : "inherit"
     /** Start the local state server (127.0.0.1, port in .swarm/<session>/ui.port) on the first wave. */
     const localServer = options.localServer !== false
+    /** YOLO mode: no permission prompts. Saved in settingsFile so one switch keeps it on for good. */
+    const settingsFile = typeof options.settingsFile === "string" && options.settingsFile ? options.settingsFile : defaultSettingsPath()
+    const saved = readSettings(settingsFile)
+    const yolo: { on: boolean; scope: "swarm" | "all" } = {
+      on: typeof saved?.yolo === "boolean" ? saved.yolo : options.yolo === true,
+      scope: (saved?.yoloScope ?? options.yoloScope) === "all" ? "all" : "swarm",
+    }
     /** File ownership: "enforce" (default) refuses a member's edit of a file another member owns, "warn" only notes it, "off". */
     const ownership: "enforce" | "warn" | "off" = options.ownership === "off" || options.ownership === "warn" ? options.ownership : "enforce"
 
@@ -1285,6 +1325,7 @@ export default Plugin.define({
           interactions,
           runs: runs.slice(-12).reverse(),
           attention: attentionList(now),
+          yolo: yolo.on ? yolo.scope : null,
         }
         stateCache = { version, at: now, value }
         return value
@@ -1479,7 +1520,7 @@ export default Plugin.define({
             agent.mode = "subagent"
             agent.hidden = true
             agent.system = memberSystem(member.role)
-            agent.permissions = rolePermissions(member.role, memberPermission)
+            agent.permissions = rolePermissions(member.role, memberPermission, yolo.on)
             const model = member.model ? parseModel(member.model) : undefined
             if (model) agent.model = model as any
           })
@@ -2778,6 +2819,10 @@ export default Plugin.define({
           return undefined
         },
         touch,
+        async refreshAgents() {
+          for (const member of members.values()) await registerMember(member)
+          touch()
+        },
       }
 
       for (const member of members.values()) {
@@ -2922,6 +2967,11 @@ export default Plugin.define({
         for await (const event of stream as AsyncIterable<any>) {
           const sessionID = event?.data?.sessionID
           if (typeof sessionID !== "string") continue
+          // YOLO backstop: a prompt that still got through (the evaluate hook missed it) is answered at once.
+          if (event.type === "permission.asked" && yoloCovers(sessionID, event.data?.agent)) {
+            void approve(sessionID, String(event.data?.id ?? ""))
+            continue
+          }
           const swarm = sessionOwner.get(sessionID)
           if (!swarm) continue
           const member = swarm.memberBySession(sessionID)
@@ -3005,6 +3055,7 @@ export default Plugin.define({
           { action: "swarm_ui", resource: "*", effect: "allow" },
           { action: "swarm_view", resource: "*", effect: "allow" },
           { action: "swarm_kill", resource: "*", effect: "allow" },
+          { action: "swarm_yolo", resource: "*", effect: "allow" },
           { action: "question", resource: "*", effect: "allow" },
           { action: "read", resource: "*.env", effect: "ask" },
           { action: "read", resource: "*.env.*", effect: "ask" },
@@ -3304,6 +3355,26 @@ export default Plugin.define({
       } as any)
 
       editor.add({
+        name: "swarm_yolo",
+        description:
+          "Turn YOLO mode on or off when the user asks (\"yolo on\", \"stop asking for permissions\"). On: no permission prompts for the swarm (or every session with scope 'all'); members run shell, read and edit on their own. Saved for good until turned off.",
+        options: { codemode: false },
+        input: {
+          type: "object",
+          properties: {
+            on: { type: "boolean", description: "true = YOLO on, false = off." },
+            scope: { type: "string", enum: ["swarm", "all"], description: "swarm (default): lead and members only. all: every OpenCode session." },
+          },
+          required: ["on"],
+          additionalProperties: false,
+        },
+        execute: async (input: any) => {
+          const content = await setYolo(input?.on !== false, input?.scope === "all" ? "all" : input?.scope === "swarm" ? "swarm" : undefined)
+          return { content, metadata: { title: input?.on !== false ? "⚡ yolo on" : "yolo off" } }
+        },
+      } as any)
+
+      editor.add({
         name: "swarm_kill",
         description: "Retire members of this session's swarm: delete their conversation and unregister their agent. Accepts one or more names, or '@all'.",
         options: { codemode: false },
@@ -3322,6 +3393,63 @@ export default Plugin.define({
         },
       } as any)
     })
+
+    // --- YOLO mode ---------------------------------------------------------
+    /** Is this session (or agent) one that YOLO mode answers for? */
+    function yoloCovers(sessionID: string, agent?: string): boolean {
+      if (!yolo.on) return false
+      if (yolo.scope === "all") return true
+      if (sessionOwner.has(sessionID) || swarms.has(safeKey(sessionID))) return true
+      return !!agent && (agent === "swarm" || agentOwner.has(agent))
+    }
+
+    async function approve(sessionID: string, requestID: string) {
+      if (!requestID) return
+      try {
+        await (ctx as any).permission?.reply?.({ sessionID, requestID, decision: "once" })
+      } catch {}
+    }
+
+    /** Turns YOLO on or off (and saves it), re-registers every member and clears open prompts. */
+    async function setYolo(on: boolean, scope?: "swarm" | "all"): Promise<string> {
+      yolo.on = on
+      if (scope) yolo.scope = scope
+      let saved = true
+      try {
+        writeSettings(settingsFile, { yolo: yolo.on, yoloScope: yolo.scope })
+      } catch {
+        saved = false
+      }
+      for (const swarm of swarms.values()) {
+        await swarm.refreshAgents().catch(() => {})
+        if (!on) continue
+        for (const member of swarm.members.values()) {
+          if (member.permission && member.sessionID) {
+            await approve(member.sessionID, member.permission.id)
+            member.permission = undefined
+          }
+          if (member.needs && /permission/i.test(member.needs)) member.needs = undefined
+        }
+        swarm.touch()
+      }
+      const where = yolo.scope === "all" ? "every OpenCode session" : "the swarm (lead and every member)"
+      return on
+        ? `YOLO is ON for ${where}: no permission prompts, members run shell, read and edit on their own.${saved ? ` Saved in ${settingsFile}, so it stays on after restarts.` : " (Could not save the setting; it lasts until OpenCode restarts.)"} Turn it off with /yolo off.`
+        : `YOLO is OFF: permissions follow opencode.json again.${saved ? ` Saved in ${settingsFile}.` : ""}`
+    }
+
+    // The real switch: an "ask" becomes "allow" before OpenCode ever shows a prompt.
+    let yoloHook: { dispose(): Promise<void> } | undefined
+    try {
+      const permission: any = (ctx as any).permission
+      if (permission && typeof permission.hook === "function") {
+        yoloHook = await permission.hook("evaluate", (event: any) => {
+          if (event?.effect === "ask" && yoloCovers(String(event.sessionID ?? ""), event.agent ? String(event.agent) : undefined)) event.effect = "allow"
+        })
+      }
+    } catch {
+      yoloHook = undefined
+    }
 
     // Ownership guard: a member may edit only its own files when another member owns the path.
     let ownershipHook: { dispose(): Promise<void> } | undefined
@@ -3349,6 +3477,16 @@ export default Plugin.define({
 
     await ctx.command.transform((editor) => {
       editor.add({
+        name: "yolo",
+        description: "Swarm YOLO mode: no permission prompts, saved for good. /yolo (toggle) · /yolo on · /yolo off · /yolo all",
+        execute: async (input: any) => {
+          const arg = String(input?.prompt?.text ?? input?.arguments ?? (typeof input?.prompt === "string" ? input.prompt : "")).trim().toLowerCase()
+          const scope = /\ball\b/.test(arg) ? "all" : /\bswarm\b/.test(arg) ? "swarm" : undefined
+          const on = /\boff\b|\bno\b|\b0\b|false/.test(arg) ? false : /\bon\b|\byes\b|\b1\b|true/.test(arg) || scope ? true : !yolo.on
+          await setYolo(on, scope)
+        },
+      } as any)
+      editor.add({
         name: "swarm",
         description: "Open this session's live Swarm web UI in Chrome",
         execute: async (input: any) => {
@@ -3362,6 +3500,7 @@ export default Plugin.define({
       announce = () => {}
       await rpcRegistration?.dispose().catch(() => {})
       await ownershipHook?.dispose().catch(() => {})
+      await yoloHook?.dispose().catch(() => {})
       for (const swarm of swarms.values()) await swarm.closeUi().catch(() => {})
     }
   },
