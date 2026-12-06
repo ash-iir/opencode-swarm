@@ -1,0 +1,1253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Swarm · Team chat</title>
+<script>
+  // Apply the theme before first paint (no flash). "auto" follows the OS.
+  (function () {
+    var pref = "auto"
+    try { pref = localStorage.getItem("swarm.theme") || "auto" } catch (e) {}
+    var dark = pref === "dark" || (pref === "auto" && window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches)
+    document.documentElement.setAttribute("data-theme", dark ? "dark" : "light")
+    document.documentElement.setAttribute("data-theme-pref", pref)
+  })()
+</script>
+<style>
+:root {
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "SFMono-Regular", "Roboto Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+  --primary: #3d5aa8; --on-primary: #ffffff;
+  --primary-container: #dbe1ff; --on-primary-container: #0b1d4d;
+  --secondary-container: #dfe2f4; --on-secondary-container: #171c2b;
+  --tertiary: #7a4a77; --tertiary-container: #fbd7f5; --on-tertiary-container: #31102f;
+  --success: #1d6b3b; --success-container: #c2efcb; --on-success-container: #00210c;
+  --error: #b3261e; --error-container: #ffdad6; --on-error-container: #410002;
+  --surface: #faf8ff; --surface-dim: #dad9e0;
+  --sc-lowest: #ffffff; --sc-low: #f4f3fa; --sc: #eeedf4; --sc-high: #e8e7ef; --sc-highest: #e2e2e9;
+  --on-surface: #1a1b21; --on-surface-variant: #454750;
+  --outline: #73757f; --outline-variant: #c5c6d0;
+  --scrim: rgba(0, 0, 0, .42);
+  --av-l: 86%; --av-s: 62%; --av-fg: 24%;
+  --shadow: 0 1px 2px rgba(0,0,0,.12), 0 2px 6px rgba(0,0,0,.08);
+  --shadow-3: 0 4px 8px rgba(0,0,0,.12), 0 12px 32px rgba(0,0,0,.14);
+  --nav-h: 80px; --bar-h: 64px;
+  --r-xs: 8px; --r-s: 12px; --r-m: 16px; --r-l: 24px; --r-xl: 28px;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --primary: #b4c5ff; --on-primary: #08286f;
+  --primary-container: #273f8b; --on-primary-container: #dbe1ff;
+  --secondary-container: #3c4153; --on-secondary-container: #dfe2f4;
+  --tertiary: #ecb3e3; --tertiary-container: #5e335c; --on-tertiary-container: #fbd7f5;
+  --success: #9bd5a9; --success-container: #0a5129; --on-success-container: #c2efcb;
+  --error: #ffb4ab; --error-container: #8c1d18; --on-error-container: #ffdad6;
+  --surface: #121318; --surface-dim: #121318;
+  --sc-lowest: #0d0e13; --sc-low: #1a1b21; --sc: #1e1f25; --sc-high: #292a2f; --sc-highest: #34353a;
+  --on-surface: #e3e1e9; --on-surface-variant: #c5c6d0;
+  --outline: #8f909a; --outline-variant: #45464f;
+  --scrim: rgba(0, 0, 0, .6);
+  --av-l: 30%; --av-s: 45%; --av-fg: 90%;
+  --shadow: 0 1px 2px rgba(0,0,0,.5), 0 2px 6px rgba(0,0,0,.3);
+  --shadow-3: 0 4px 8px rgba(0,0,0,.4), 0 12px 32px rgba(0,0,0,.5);
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; font-family: var(--font); font-size: 15px; line-height: 1.45;
+  background: var(--surface); color: var(--on-surface);
+  -webkit-tap-highlight-color: transparent;
+}
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+button:focus-visible, input:focus-visible, [tabindex]:focus-visible, .node:focus-visible {
+  outline: 3px solid var(--primary); outline-offset: 2px;
+}
+svg { display: block; }
+.ic { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.ic.sm { width: 18px; height: 18px; }
+.sr { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.mono { font-family: var(--mono); font-size: .92em; }
+[hidden] { display: none !important; }
+
+/* ---------- navigation: bottom bar on phones, rail on desktop ---------- */
+.nav {
+  position: fixed; z-index: 30; left: 0; right: 0; bottom: 0;
+  height: calc(var(--nav-h) + env(safe-area-inset-bottom)); padding-bottom: env(safe-area-inset-bottom);
+  display: flex; background: var(--sc); border-top: 1px solid var(--outline-variant);
+}
+.rail-brand { display: none; }
+.nav-item {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  color: var(--on-surface-variant); font-size: 12px; font-weight: 600; letter-spacing: .02em; position: relative;
+}
+.nav-ind { width: 64px; height: 32px; border-radius: 16px; display: grid; place-items: center; position: relative; transition: background .2s; }
+.nav-item[aria-current="page"] { color: var(--on-surface); }
+.nav-item[aria-current="page"] .nav-ind { background: var(--secondary-container); color: var(--on-secondary-container); }
+.badge {
+  position: absolute; top: -3px; left: 38px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px;
+  background: var(--error); color: var(--surface); font-size: 11px; font-weight: 700; line-height: 18px; text-align: center;
+}
+:root[data-theme="dark"] .badge { color: #3a0906; }
+.badge.soft { background: var(--tertiary-container); color: var(--on-tertiary-container); }
+
+/* ---------- shell ---------- */
+.shell { min-height: 100vh; min-height: 100dvh; padding-bottom: calc(var(--nav-h) + env(safe-area-inset-bottom)); }
+.appbar {
+  position: sticky; top: 0; z-index: 20; height: var(--bar-h);
+  display: flex; align-items: center; gap: 8px; padding: 0 8px 0 16px;
+  background: var(--surface); transition: background .2s;
+}
+.appbar.raised { background: var(--sc); }
+.brand { width: 36px; height: 36px; border-radius: 12px; background: var(--primary-container); color: var(--on-primary-container); display: grid; place-items: center; flex: none; }
+.ab-titles { flex: 1; min-width: 0; }
+.ab-titles h1 { margin: 0; font-size: 18px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ab-sub { font-size: 12px; color: var(--on-surface-variant); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conn {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 16px; flex: none;
+  font-size: 12px; font-weight: 600; background: var(--sc-high); color: var(--on-surface-variant);
+}
+.conn i { width: 8px; height: 8px; border-radius: 50%; background: var(--outline); }
+.conn.live { background: var(--success-container); color: var(--on-success-container); }
+.conn.live i { background: var(--success); animation: blink 2s infinite; }
+.conn.reconnecting { background: var(--tertiary-container); color: var(--on-tertiary-container); }
+.conn.reconnecting i { background: var(--tertiary); }
+.conn.offline { background: var(--error-container); color: var(--on-error-container); }
+.conn.offline i { background: var(--error); }
+.icon-btn { width: 48px; height: 48px; border-radius: 24px; display: grid; place-items: center; flex: none; color: var(--on-surface-variant); }
+.icon-btn:hover { background: color-mix(in srgb, var(--on-surface) 8%, transparent); }
+
+.panes { display: block; }
+.pane { display: none; padding: 0 12px 24px; min-width: 0; --sticky-top: var(--bar-h); }
+body[data-tab="feed"] #pane-feed, body[data-tab="team"] #pane-team, body[data-tab="runs"] #pane-runs, body[data-tab="hive"] #pane-hive { display: block; }
+.pane-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 8px 4px 12px; }
+.pane-head h2 { margin: 0; font-size: 22px; font-weight: 500; }
+.pane-head .sub { font-size: 13px; color: var(--on-surface-variant); }
+
+/* ---------- mission card ---------- */
+.card { background: var(--sc-low); border-radius: var(--r-l); padding: 16px; }
+.mission { margin: 4px 0 8px; background: var(--primary-container); color: var(--on-primary-container); }
+.m-row { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.overline { font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; opacity: .85; }
+.goal { margin: 6px 0 0; font-size: 16px; line-height: 1.4; font-weight: 500; overflow-wrap: anywhere; white-space: pre-wrap; }
+.goal.clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.goal.empty { opacity: .75; font-weight: 400; font-style: italic; }
+.text-btn { min-height: 40px; padding: 0 12px; border-radius: 20px; font-weight: 600; font-size: 14px; color: var(--primary); }
+.mission .text-btn { color: inherit; margin-left: -12px; text-decoration: underline; text-underline-offset: 3px; }
+.text-btn:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
+.pill { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 14px; font-size: 12px; font-weight: 700; white-space: nowrap; flex: none; }
+.pill.run { background: var(--tertiary-container); color: var(--on-tertiary-container); }
+.pill.ok { background: var(--success-container); color: var(--on-success-container); }
+.pill.fail { background: var(--error-container); color: var(--on-error-container); }
+.pill.idle { background: var(--sc-highest); color: var(--on-surface-variant); }
+.mission .pill.idle { background: color-mix(in srgb, var(--on-primary-container) 12%, transparent); color: inherit; }
+.bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; gap: 2px; margin: 14px 0 8px; background: color-mix(in srgb, var(--on-primary-container) 12%, transparent); }
+.bar > span { display: block; height: 100%; min-width: 6px; }
+.seg-ok { background: var(--success); }
+.seg-working { background: var(--tertiary); background-image: repeating-linear-gradient(-45deg, transparent 0 6px, rgba(255,255,255,.28) 6px 12px); background-size: 34px 34px; animation: stripes 1.2s linear infinite; }
+.seg-queued { background: var(--outline); opacity: .55; }
+.seg-failed { background: var(--error); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; align-items: center; }
+.legend b { font-weight: 700; }
+.legend .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+.legend .elapsed { margin-left: auto; display: inline-flex; gap: 4px; align-items: center; font-variant-numeric: tabular-nums; font-weight: 600; }
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 14px; }
+.stat { background: color-mix(in srgb, var(--surface) 70%, transparent); color: var(--on-surface); border-radius: var(--r-s); padding: 8px 10px; min-width: 0; }
+.stat .v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat .k .x { display: none; }
+@media (min-width: 1200px) { .stats .stat .k .x { display: inline; } }
+.stat .k { font-size: 11px; color: var(--on-surface-variant); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---------- toolbar: search + chips ---------- */
+.toolbar { position: sticky; top: var(--sticky-top); z-index: 10; background: var(--surface); padding: 8px 0 6px; margin: 0 -12px; padding-left: 12px; padding-right: 12px; }
+.search { display: flex; align-items: center; gap: 8px; height: 48px; border-radius: 24px; background: var(--sc-high); padding: 0 6px 0 14px; color: var(--on-surface-variant); }
+.search input { flex: 1; min-width: 0; height: 100%; border: 0; background: none; color: var(--on-surface); font: inherit; font-size: 15px; outline: none; }
+.search input::placeholder { color: var(--on-surface-variant); }
+.search input::-webkit-search-cancel-button { display: none; }
+.search .icon-btn { width: 40px; height: 40px; }
+.chips { display: flex; gap: 8px; overflow-x: auto; padding: 8px 0 2px; scrollbar-width: none; max-width: 100%; }
+.chips::-webkit-scrollbar { display: none; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 14px; border-radius: 12px; flex: none;
+  border: 1px solid var(--outline-variant); color: var(--on-surface-variant); font-size: 14px; font-weight: 600; max-width: 220px;
+}
+.chip > span:not(.mini) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip[aria-pressed="true"] { background: var(--secondary-container); color: var(--on-secondary-container); border-color: transparent; }
+.chip.danger[aria-pressed="true"] { background: var(--error-container); color: var(--on-error-container); }
+.chip .n { font-variant-numeric: tabular-nums; opacity: .8; }
+.mini { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-size: 10px; font-weight: 700; flex: none;
+  background: hsl(var(--h) var(--av-s) var(--av-l)); color: hsl(var(--h) 60% var(--av-fg)); }
+.mini.work { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--tertiary); }
+
+/* ---------- chat ---------- */
+.chat { display: flex; flex-direction: column; gap: 10px; padding: 8px 0 8px; }
+.sep { display: flex; justify-content: center; margin: 6px 0 2px; }
+.sep span { font-size: 12px; font-weight: 600; color: var(--on-surface-variant); background: var(--sc); padding: 4px 12px; border-radius: 12px; }
+.msg { display: flex; gap: 8px; align-items: flex-start; max-width: 100%; }
+.msg.lead { flex-direction: row-reverse; }
+.av {
+  width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; flex: none; position: relative;
+  font-size: 14px; font-weight: 700; letter-spacing: .02em;
+  background: hsl(var(--h) var(--av-s) var(--av-l)); color: hsl(var(--h) 60% var(--av-fg));
+}
+.av.lead { background: var(--primary); color: var(--on-primary); }
+.av.lg { width: 48px; height: 48px; font-size: 16px; }
+.av.xl { width: 56px; height: 56px; font-size: 19px; }
+.av .sd { position: absolute; right: -1px; bottom: -1px; width: 14px; height: 14px; border-radius: 50%; border: 2.5px solid var(--surface); background: var(--outline); }
+.av .sd.working { background: var(--tertiary); }
+.av .sd.failed { background: var(--error); }
+.av.pulse::after { content: ""; position: absolute; inset: -4px; border-radius: 50%; border: 2px solid var(--tertiary); animation: ring 1.8s ease-out infinite; }
+.msg-body { min-width: 0; max-width: min(85%, 620px); display: flex; flex-direction: column; align-items: flex-start; }
+.msg.lead .msg-body { align-items: flex-end; }
+.msg.lead .meta { justify-content: flex-end; }
+.meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--on-surface-variant); padding: 0 4px 3px; max-width: 100%; min-width: 0; }
+.meta .who { font-weight: 700; color: var(--on-surface); font-size: 13px; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meta .role { text-transform: lowercase; }
+.to { display: inline-flex; align-items: center; min-height: 24px; }
+button.to { min-height: 32px; position: relative; }
+button.to::after { content: ""; position: absolute; inset: -6px -2px; }
+.to span { display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 8px; border-radius: 11px; background: var(--sc-high); color: var(--on-surface-variant); font-weight: 600; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.to.all span { background: var(--secondary-container); color: var(--on-secondary-container); }
+.bubble {
+  background: var(--sc-high); color: var(--on-surface); padding: 10px 14px; border-radius: 4px 20px 20px 20px;
+  overflow-wrap: anywhere; word-break: break-word; max-width: 100%; position: relative;
+}
+.msg.lead .bubble { background: var(--primary-container); color: var(--on-primary-container); border-radius: 20px 4px 20px 20px; }
+.msg.fail .bubble { background: var(--error-container); color: var(--on-error-container); }
+.msg.done .bubble { background: var(--sc-highest); }
+.txt { white-space: pre-wrap; }
+.txt.clamp { max-height: 11.5em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 60%, transparent); mask-image: linear-gradient(#000 60%, transparent); }
+.bubble .text-btn { margin: 4px 0 -6px -10px; color: inherit; font-size: 13px; }
+.tag { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; margin-bottom: 4px; }
+.tag.ok { color: var(--success); }
+.tag.bad { color: var(--error); }
+.msg.fail .tag.bad { color: var(--on-error-container); }
+.time { font-variant-numeric: tabular-nums; }
+.msg.typing .bubble { background: var(--tertiary-container); color: var(--on-tertiary-container); display: flex; align-items: center; gap: 10px; border-radius: 4px 20px 20px 20px; }
+.dots { display: inline-flex; gap: 4px; flex: none; }
+.dots i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: .35; animation: dot 1.2s infinite; }
+.dots i:nth-child(2) { animation-delay: .15s; } .dots i:nth-child(3) { animation-delay: .3s; }
+.act { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.subline { font-size: 12px; color: var(--on-surface-variant); padding: 4px 4px 0; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.note { text-align: center; font-size: 12px; color: var(--on-surface-variant); padding: 8px; }
+.newpill {
+  position: fixed; z-index: 25; left: 50%; transform: translateX(-50%); top: calc(var(--bar-h) + 120px);
+  display: inline-flex; align-items: center; gap: 6px; height: 40px; padding: 0 16px; border-radius: 20px;
+  background: var(--primary); color: var(--on-primary); font-weight: 700; font-size: 14px; box-shadow: var(--shadow-3);
+}
+.empty { text-align: center; padding: 40px 24px; color: var(--on-surface-variant); }
+.empty .art { width: 72px; height: 72px; border-radius: 24px; margin: 0 auto 14px; display: grid; place-items: center; background: var(--sc-high); color: var(--primary); }
+.empty .art .ic { width: 36px; height: 36px; stroke-width: 1.6; }
+.empty h3 { margin: 0 0 6px; color: var(--on-surface); font-size: 17px; font-weight: 600; }
+.empty p { margin: 0 auto; max-width: 320px; font-size: 14px; }
+
+/* ---------- team list ---------- */
+.list { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; }
+.member {
+  display: flex; gap: 14px; align-items: flex-start; width: 100%; text-align: left; padding: 12px 12px; border-radius: var(--r-m);
+  background: var(--sc-low); min-height: 72px;
+}
+.member:hover { background: var(--sc); }
+.member.working { background: color-mix(in srgb, var(--tertiary-container) 45%, var(--sc-low)); }
+.member.failed { background: color-mix(in srgb, var(--error-container) 40%, var(--sc-low)); }
+.m-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.m-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.m-name { font-weight: 600; font-size: 16px; min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-sub { font-size: 12px; color: var(--on-surface-variant); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m-line { font-size: 13.5px; color: var(--on-surface-variant); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.m-line.now { color: var(--on-tertiary-container); font-weight: 600; -webkit-line-clamp: 1; }
+.m-line b { color: var(--on-surface); font-weight: 600; }
+.st { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px; border-radius: 8px; font-size: 12px; font-weight: 700; flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.st.working { background: var(--tertiary-container); color: var(--on-tertiary-container); }
+.st.idle { background: var(--sc-highest); color: var(--on-surface-variant); }
+.st.failed, .st.fail { background: var(--error-container); color: var(--on-error-container); }
+.st.ok { background: var(--success-container); color: var(--on-success-container); }
+.st.queued { background: var(--sc-highest); color: var(--on-surface-variant); }
+.totals { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 8px; margin-bottom: 4px; }
+.totals .stat { background: var(--sc-low); }
+
+/* ---------- runs ---------- */
+.runs { display: flex; flex-direction: column; gap: 12px; }
+.run { background: var(--sc-low); border-radius: var(--r-l); padding: 16px; min-width: 0; }
+.run.current { background: var(--sc); outline: 2px solid var(--tertiary-container); }
+.run .goal { font-size: 15px; font-weight: 500; }
+.run .bar { background: var(--sc-highest); margin: 12px 0 10px; }
+.run-meta { font-size: 12px; color: var(--on-surface-variant); font-variant-numeric: tabular-nums; }
+.run-members { display: flex; flex-direction: column; gap: 2px; margin-top: 8px; }
+.rm { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 4px 8px; border-radius: 12px; width: 100%; text-align: left; }
+.rm:hover { background: var(--sc-high); }
+.rm .av { width: 32px; height: 32px; font-size: 12px; }
+.rm .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.rm .nm small { font-weight: 400; color: var(--on-surface-variant); margin-left: 6px; }
+.rm .ms { font-size: 12px; color: var(--on-surface-variant); font-variant-numeric: tabular-nums; min-width: 48px; text-align: right; }
+
+/* ---------- hive ---------- */
+.hive-card { background: var(--sc-low); border-radius: var(--r-l); padding: 8px; }
+.hive-svg { width: 100%; height: auto; max-height: 72vh; margin: 0 auto; touch-action: manipulation; }
+.edge { stroke: var(--outline-variant); fill: none; stroke-linecap: round; }
+.edge.active { stroke: var(--primary); stroke-dasharray: 6 8; animation: flow 1s linear infinite; }
+.node { cursor: pointer; outline: none; }
+.node circle.body { fill: var(--sc-highest); stroke: var(--surface); stroke-width: 3; }
+.node.working circle.body { fill: var(--tertiary-container); stroke: var(--tertiary); }
+.node.failed circle.body { fill: var(--error-container); stroke: var(--error); }
+.node.lead circle.body { fill: var(--primary); stroke: var(--primary-container); stroke-width: 5; }
+.node text { fill: var(--on-surface); font-family: var(--font); font-weight: 700; text-anchor: middle; dominant-baseline: central; pointer-events: none; }
+.node.lead text.init { fill: var(--on-primary); }
+.node text.lbl { font-weight: 600; fill: var(--on-surface-variant); }
+.node:focus-visible circle.body { stroke: var(--primary); stroke-width: 4; }
+.node .halo { fill: none; stroke: var(--tertiary); stroke-width: 2; opacity: .6; transform-box: fill-box; transform-origin: center; animation: halo 1.8s ease-out infinite; }
+.hive-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; justify-content: center; font-size: 12px; color: var(--on-surface-variant); padding: 4px 8px 8px; }
+.hive-legend i { display: inline-block; width: 18px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; background: var(--outline-variant); }
+.hive-legend i.a { background: var(--primary); }
+.wires { margin-top: 12px; display: flex; flex-direction: column; gap: 2px; }
+.wire { display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 4px 12px; border-radius: 12px; background: var(--sc-low); font-size: 14px; width: 100%; text-align: left; }
+.wire .pair { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wire .pair b { font-weight: 600; }
+.wire .c { font-size: 12px; color: var(--on-surface-variant); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.livedot { width: 8px; height: 8px; border-radius: 50%; background: var(--outline-variant); flex: none; }
+.livedot.on { background: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 25%, transparent); }
+.section-title { font-size: 14px; font-weight: 600; color: var(--on-surface-variant); margin: 18px 4px 8px; }
+
+/* ---------- bottom sheet ---------- */
+.scrim { position: fixed; inset: 0; z-index: 40; background: var(--scrim); opacity: 0; transition: opacity .25s; }
+.scrim.show { opacity: 1; }
+.sheet {
+  position: fixed; z-index: 41; left: 0; right: 0; bottom: 0; max-height: 92vh; max-height: 92dvh;
+  background: var(--sc-low); border-radius: var(--r-xl) var(--r-xl) 0 0; box-shadow: var(--shadow-3);
+  display: flex; flex-direction: column; transform: translateY(100%); transition: transform .3s cubic-bezier(.2,0,0,1);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.sheet.show { transform: translateY(0); }
+.sheet-top { flex: none; padding: 0 8px 8px 20px; touch-action: none; }
+.handle { width: 100%; height: 28px; display: grid; place-items: center; cursor: grab; }
+.handle::before { content: ""; width: 32px; height: 4px; border-radius: 2px; background: var(--outline); opacity: .6; }
+.sh-head { display: flex; gap: 14px; align-items: center; }
+.sh-titles { flex: 1; min-width: 0; }
+.sh-titles h2 { margin: 0; font-size: 22px; font-weight: 500; overflow-wrap: anywhere; line-height: 1.25; }
+.sh-titles .m-sub { white-space: normal; overflow-wrap: anywhere; margin-top: 2px; }
+.sheet-body { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 4px 16px 24px; }
+.now-card { display: flex; gap: 12px; align-items: center; background: var(--tertiary-container); color: var(--on-tertiary-container); border-radius: var(--r-m); padding: 12px 16px; margin: 8px 0 4px; }
+.now-card .act { flex: 1; }
+.now-card .el { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 13px; white-space: nowrap; }
+.grid { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px; margin-top: 12px; }
+.grid .stat { background: var(--sc); }
+.grid .stat .v { font-size: 15px; }
+.block { background: var(--sc); border-radius: var(--r-m); padding: 14px 16px; margin-top: 12px; }
+.block-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: -4px -8px 6px 0; min-height: 40px; }
+.block-h h3 { margin: 0; font-size: 14px; font-weight: 700; color: var(--on-surface-variant); letter-spacing: .02em; }
+.block .body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14.5px; }
+.block.report .body { font-family: var(--mono); font-size: 13px; line-height: 1.55; }
+.block.fail { background: var(--error-container); color: var(--on-error-container); }
+.block.fail h3 { color: inherit; }
+.tonal-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 16px; border-radius: 20px; background: var(--secondary-container); color: var(--on-secondary-container); font-weight: 600; font-size: 14px; }
+.sheet .chat { padding-top: 4px; }
+.skel { height: 14px; border-radius: 7px; background: var(--sc-high); margin: 10px 0; animation: blink 1.4s infinite; }
+.warnbox { background: var(--sc-high); border-radius: var(--r-s); padding: 10px 14px; font-size: 13px; margin-top: 10px; color: var(--on-surface-variant); }
+
+.snackbar {
+  position: fixed; z-index: 60; left: 50%; bottom: calc(var(--nav-h) + 16px + env(safe-area-inset-bottom)); transform: translate(-50%, 20px);
+  background: var(--on-surface); color: var(--surface); padding: 12px 18px; border-radius: 8px; font-size: 14px; box-shadow: var(--shadow-3);
+  opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; max-width: calc(100vw - 32px);
+}
+.snackbar.show { opacity: 1; transform: translate(-50%, 0); }
+
+@keyframes blink { 50% { opacity: .45; } }
+@keyframes dot { 0%, 60%, 100% { opacity: .3; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-3px); } }
+@keyframes ring { 0% { opacity: .9; transform: scale(.92); } 100% { opacity: 0; transform: scale(1.25); } }
+@keyframes halo { 0% { opacity: .7; transform: scale(1); } 100% { opacity: 0; transform: scale(1.45); } }
+@keyframes flow { to { stroke-dashoffset: -14; } }
+@keyframes stripes { to { background-position: 34px 0; } }
+
+/* ---------- desktop: left rail, feed + team side by side ---------- */
+@media (min-width: 900px) {
+  .nav { top: 0; right: auto; bottom: 0; width: 88px; height: auto; padding: 12px 0 0; flex-direction: column; justify-content: flex-start; gap: 12px; border-top: 0; border-right: 1px solid var(--outline-variant); }
+  .rail-brand { display: grid; place-items: center; height: 56px; margin-bottom: 20px; }
+  .nav-item { flex: none; height: 64px; }
+  .shell { margin-left: 88px; padding-bottom: 0; height: 100vh; height: 100dvh; display: flex; flex-direction: column; min-height: 0; }
+  .appbar { position: relative; padding: 0 16px 0 24px; flex: none; }
+  .appbar .brand { display: none; }
+  .panes { flex: 1; min-height: 0; display: flex; gap: 0; }
+  .pane { overflow-y: auto; padding: 0 24px 32px; --sticky-top: 0px; }
+  .toolbar { margin: 0 -24px; padding-left: 24px; padding-right: 24px; }
+  body[data-tab="feed"] #pane-feed, body[data-tab="team"] #pane-feed { display: block; flex: 1.5; }
+  body[data-tab="feed"] #pane-team, body[data-tab="team"] #pane-team { display: block; flex: 1; max-width: 520px; border-left: 1px solid var(--outline-variant); background: var(--sc-lowest); }
+  :root[data-theme="dark"] body[data-tab="feed"] #pane-team, :root[data-theme="dark"] body[data-tab="team"] #pane-team { background: var(--surface); }
+  #pane-team .toolbar { background: inherit; }
+  body[data-tab="runs"] #pane-runs, body[data-tab="hive"] #pane-hive { display: block; flex: 1; }
+  #pane-runs > *, #pane-hive > * { max-width: 1040px; margin-left: auto; margin-right: auto; }
+  .hive-wrap { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+  .hive-wrap .wires { margin-top: 0; }
+  .runs { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); }
+  .sheet { left: 50%; right: auto; width: min(680px, calc(100vw - 48px)); margin-left: calc(min(680px, calc(100vw - 48px)) / -2); }
+  .snackbar { bottom: 24px; }
+  .newpill { top: calc(var(--bar-h) + 140px); left: calc(88px + 30%); }
+}
+@media (max-width: 380px) {
+  .stats, .totals { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .grid { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .conn span { display: none; }
+  .conn { padding: 0 10px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  .dots i { opacity: .8; }
+}
+</style>
+</head>
+<body data-tab="feed">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v9a1.5 1.5 0 0 1-1.5 1.5H9l-5 4z"/><path d="M8 9h8M8 12h5"/></symbol>
+    <symbol id="i-team" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 19.5c.8-3.3 3.4-5.2 6.5-5.2s5.7 1.9 6.5 5.2"/><circle cx="17.2" cy="8.8" r="2.6"/><path d="M16.4 14.3c2.5.2 4.4 1.8 5.1 4.6"/></symbol>
+    <symbol id="i-runs" viewBox="0 0 24 24"><path d="M4 6h10M4 12h7M4 18h10"/><path d="M16 9.5v5l4-2.5z"/></symbol>
+    <symbol id="i-hive" viewBox="0 0 24 24"><path d="M12 2.8l7.8 4.5v9.2L12 21l-7.8-4.5V7.3z"/><circle cx="12" cy="12" r="2.4"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2"/><path d="M15.5 8.5V5.5A1.5 1.5 0 0 0 14 4H5.5A1.5 1.5 0 0 0 4 5.5V14a1.5 1.5 0 0 0 1.5 1.5h3"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></symbol>
+    <symbol id="i-auto" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor"/></symbol>
+    <symbol id="i-sort-new" viewBox="0 0 24 24"><path d="M8 20V5M4 9l4-4 4 4M14 7h6M14 12h4.5M14 17h3"/></symbol>
+    <symbol id="i-sort-old" viewBox="0 0 24 24"><path d="M8 4v15M4 15l4 4 4-4M14 7h3M14 12h4.5M14 17h6"/></symbol>
+    <symbol id="i-timer" viewBox="0 0 24 24"><circle cx="12" cy="13.5" r="7.5"/><path d="M12 10v3.5l2.5 2M9.5 2.5h5"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.6v.01"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+  </defs>
+</svg>
+
+<nav class="nav" aria-label="Sections">
+  <div class="rail-brand"><span class="brand" style="display:grid"><svg class="ic"><use href="#i-hive"/></svg></span></div>
+  <button class="nav-item" data-tab="feed" aria-current="page"><span class="nav-ind"><svg class="ic"><use href="#i-chat"/></svg><span class="badge" id="badge-feed" hidden></span></span><span>Feed</span></button>
+  <button class="nav-item" data-tab="team"><span class="nav-ind"><svg class="ic"><use href="#i-team"/></svg><span class="badge soft" id="badge-team" hidden></span></span><span>Team</span></button>
+  <button class="nav-item" data-tab="runs"><span class="nav-ind"><svg class="ic"><use href="#i-runs"/></svg></span><span>Runs</span></button>
+  <button class="nav-item" data-tab="hive"><span class="nav-ind"><svg class="ic"><use href="#i-hive"/></svg></span><span>Hive</span></button>
+</nav>
+
+<div class="shell">
+  <header class="appbar" id="appbar">
+    <span class="brand"><svg class="ic"><use href="#i-hive"/></svg></span>
+    <div class="ab-titles"><h1 id="t-title">Swarm</h1><div class="ab-sub" id="t-sub">Connecting…</div></div>
+    <span class="conn" id="conn" role="status" aria-live="polite"><i></i><span>Connecting</span></span>
+    <button class="icon-btn" id="theme-btn" type="button" aria-label="Theme"><svg class="ic"><use href="#i-auto"/></svg></button>
+  </header>
+
+  <main class="panes">
+    <section class="pane" id="pane-feed" aria-labelledby="feed-h">
+      <h2 id="feed-h" class="sr">Feed</h2>
+      <div id="mission"></div>
+      <div class="toolbar" id="feed-toolbar">
+        <div class="search">
+          <svg class="ic sm"><use href="#i-search"/></svg>
+          <input id="feed-q" type="search" placeholder="Search messages" aria-label="Search messages" autocomplete="off">
+          <button class="icon-btn" id="feed-clear" type="button" aria-label="Clear search" hidden><svg class="ic sm"><use href="#i-close"/></svg></button>
+          <button class="icon-btn" id="sort-btn" type="button" aria-pressed="true" aria-label="Newest first" title="Newest first"><svg class="ic sm"><use href="#i-sort-new"/></svg></button>
+        </div>
+        <div class="chips" id="feed-chips" role="toolbar" aria-label="Filter by member"></div>
+      </div>
+      <div id="feed" class="chat"></div>
+    </section>
+
+    <section class="pane" id="pane-team" aria-labelledby="team-h">
+      <div class="pane-head"><h2 id="team-h">Team</h2><span class="sub" id="team-sub"></span></div>
+      <div class="totals" id="totals"></div>
+      <div class="toolbar">
+        <div class="search">
+          <svg class="ic sm"><use href="#i-search"/></svg>
+          <input id="team-q" type="search" placeholder="Find a member" aria-label="Find a member" autocomplete="off">
+        </div>
+        <div class="chips" id="team-chips" role="toolbar" aria-label="Filter by status"></div>
+      </div>
+      <div class="list" id="team"></div>
+    </section>
+
+    <section class="pane" id="pane-runs" aria-labelledby="runs-h">
+      <div class="pane-head"><h2 id="runs-h">Runs</h2><span class="sub" id="runs-sub"></span></div>
+      <div class="runs" id="runs"></div>
+    </section>
+
+    <section class="pane" id="pane-hive" aria-labelledby="hive-h">
+      <div class="pane-head"><h2 id="hive-h">Hive</h2><span class="sub" id="hive-sub"></span></div>
+      <div id="hive"></div>
+    </section>
+  </main>
+</div>
+
+<button class="newpill" id="newpill" type="button" hidden><svg class="ic sm"><use href="#i-up"/></svg><span></span></button>
+<div class="scrim" id="scrim" hidden></div>
+<section class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sh-name" hidden>
+  <div class="sheet-top" id="sheet-top">
+    <div class="handle" id="handle" aria-hidden="true"></div>
+    <div class="sh-head" id="sh-head"></div>
+  </div>
+  <div class="sheet-body" id="sheet-body"></div>
+</section>
+<div class="snackbar" id="snack" role="status" aria-live="polite"></div>
+
+<script>
+"use strict"
+;(function () {
+  // ------------------------------------------------------------ helpers
+  var $ = function (s, r) { return (r || document).querySelector(s) }
+  var MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }
+  function esc(v) { return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) { return MAP[c] }) }
+  function icon(id, cls) { return '<svg class="ic' + (cls ? " " + cls : "") + '" aria-hidden="true"><use href="#i-' + id + '"/></svg>' }
+
+  // Times are ISO from the plugin; also accept "Sun 2026-12-06 2:05 PM CET (UTC+01:00)" style strings.
+  function parseT(v) {
+    if (v == null || v === "") return NaN
+    if (typeof v === "number") return v
+    var s = String(v)
+    if (/^\d{4}-\d{2}-\d{2}T/.test(s)) { var t = Date.parse(s); if (!isNaN(t)) return t }
+    var m = /(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?[^]*?(?:UTC|GMT)([+-])(\d{1,2}):?(\d{2})/i.exec(s)
+    if (m) {
+      var h = +m[4]
+      if (m[7]) { var pm = m[7].toUpperCase() === "PM"; if (h === 12) h = pm ? 12 : 0; else if (pm) h += 12 }
+      var off = (m[8] === "-" ? -1 : 1) * (+m[9] * 60 + +m[10])
+      return Date.UTC(+m[1], +m[2] - 1, +m[3], h, +m[5], +(m[6] || 0)) - off * 60000
+    }
+    var t2 = Date.parse(s)
+    return isNaN(t2) ? NaN : t2
+  }
+  var skew = 0
+  function serverNow() { return Date.now() + skew }
+  function pad(n) { return n < 10 ? "0" + n : "" + n }
+  function fmtDur(ms) {
+    if (ms == null || isNaN(ms)) return "—"
+    ms = Math.max(0, ms)
+    if (ms < 1000) return Math.round(ms) + "ms"
+    var s = Math.floor(ms / 1000)
+    if (s < 60) return s + "s"
+    var m = Math.floor(s / 60); s = s % 60
+    if (m < 60) return m + "m " + pad(s) + "s"
+    var h = Math.floor(m / 60); m = m % 60
+    if (h < 48) return h + "h " + pad(m) + "m"
+    return Math.floor(h / 24) + "d " + (h % 24) + "h"
+  }
+  function fmtTok(n) {
+    n = +n || 0
+    if (n < 1000) return String(n)
+    if (n < 1e6) return (n / 1e3).toFixed(n < 1e4 ? 1 : 0).replace(/\.0$/, "") + "k"
+    return (n / 1e6).toFixed(n < 1e7 ? 2 : 1).replace(/\.0+$/, "") + "M"
+  }
+  function fmtClock(t) { if (isNaN(t)) return ""; var d = new Date(t); return pad(d.getHours()) + ":" + pad(d.getMinutes()) }
+  function dayKey(t) { var d = new Date(t); return d.getFullYear() + "-" + d.getMonth() + "-" + d.getDate() }
+  function fmtDay(t) {
+    if (isNaN(t)) return ""
+    var now = new Date(serverNow()), d = new Date(t)
+    if (dayKey(t) === dayKey(now.getTime())) return "Today"
+    var y = new Date(now); y.setDate(now.getDate() - 1)
+    if (dayKey(t) === dayKey(y.getTime())) return "Yesterday"
+    return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })
+  }
+  function fmtWhen(t) { if (isNaN(t)) return "—"; var day = fmtDay(t); return (day === "Today" ? "" : day + " ") + fmtClock(t) }
+  function ago(t) {
+    if (isNaN(t)) return ""
+    var s = Math.max(0, (serverNow() - t) / 1000)
+    if (s < 45) return "just now"
+    if (s < 3600) return Math.round(s / 60) + " min ago"
+    if (s < 86400) return Math.round(s / 3600) + " h ago"
+    return Math.round(s / 86400) + " d ago"
+  }
+  function hue(name) { var h = 0, s = String(name); for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return (h % 300 + 140) % 360 }
+  function initials(name) {
+    var parts = String(name || "?").split(/[\s_\-.]+/).filter(Boolean)
+    if (parts.length === 1 && Array.from(parts[0]).length <= 3) return parts[0].toUpperCase()
+    var a = Array.from(parts[0] || "?"), b = parts[1] ? Array.from(parts[1]) : []
+    return ((a[0] || "?") + (b[0] || a[1] || "")).toUpperCase()
+  }
+  function avatar(name, opts) {
+    opts = opts || {}
+    if (name === "lead") return '<span class="av lead ' + (opts.size || "") + '" aria-hidden="true">L</span>'
+    var cls = "av " + (opts.size || "") + (opts.pulse ? " pulse" : "")
+    var inner = esc(initials(name)) + (opts.status ? '<span class="sd ' + esc(opts.status) + '"></span>' : "")
+    if (opts.button) return '<button type="button" class="' + cls + '" style="--h:' + hue(name) + '" data-open="' + esc(name) + '" aria-label="Open ' + esc(name) + '">' + inner + "</button>"
+    return '<span class="' + cls + '" style="--h:' + hue(name) + '" aria-hidden="true">' + inner + "</span>"
+  }
+  var isFail = function (text) { return /^\s*(failed|error)\b/i.test(String(text || "")) }
+  var isDone = function (text) { return /^\s*done\s*:/i.test(String(text || "")) }
+  function stripPrefix(text) { return String(text || "").replace(/^\s*(done|failed)\s*:\s*/i, "") }
+  var wide = window.matchMedia("(min-width: 900px)")
+
+  // ------------------------------------------------------------ state
+  var S = null
+  var ui = {
+    tab: "feed", q: "", agent: null, failOnly: false, newestFirst: true, expanded: {}, goalOpen: false,
+    teamQ: "", teamFilter: "all", sheet: null, detail: null, detailErr: null, detailSig: "", lastFetch: 0,
+    seenSeq: null, unseen: 0, pillNew: 0
+  }
+  var lastHtml = {}
+
+  function setHtml(el, html, key) {
+    if (lastHtml[key] === html) return false
+    lastHtml[key] = html; el.innerHTML = html; return true
+  }
+  function memberByName(n) { if (!S) return null; for (var i = 0; i < S.members.length; i++) if (S.members[i].name === n) return S.members[i]; return null }
+
+  // ------------------------------------------------------------ theme
+  var themeBtn = $("#theme-btn")
+  function themePref() { try { return localStorage.getItem("swarm.theme") || "auto" } catch (e) { return "auto" } }
+  function applyTheme() {
+    var pref = themePref()
+    var dark = pref === "dark" || (pref === "auto" && window.matchMedia("(prefers-color-scheme: dark)").matches)
+    document.documentElement.setAttribute("data-theme", dark ? "dark" : "light")
+    document.documentElement.setAttribute("data-theme-pref", pref)
+    var label = pref === "auto" ? "Theme: follow system (" + (dark ? "dark" : "light") + ")" : "Theme: " + pref
+    themeBtn.setAttribute("aria-label", label + ". Tap to change")
+    themeBtn.title = label
+    themeBtn.innerHTML = icon(pref === "auto" ? "auto" : pref === "dark" ? "moon" : "sun")
+  }
+  themeBtn.addEventListener("click", function () {
+    var next = { auto: "light", light: "dark", dark: "auto" }[themePref()] || "auto"
+    try { localStorage.setItem("swarm.theme", next) } catch (e) {}
+    applyTheme()
+    snack(next === "auto" ? "Theme follows your system" : next === "dark" ? "Dark theme" : "Light theme")
+  })
+  var mq = window.matchMedia("(prefers-color-scheme: dark)")
+  if (mq.addEventListener) mq.addEventListener("change", applyTheme); else if (mq.addListener) mq.addListener(applyTheme)
+  applyTheme()
+
+  // ------------------------------------------------------------ snackbar
+  var snackT = 0
+  function snack(text) {
+    var el = $("#snack"); el.textContent = text; el.classList.add("show")
+    clearTimeout(snackT); snackT = setTimeout(function () { el.classList.remove("show") }, 2200)
+  }
+
+  // ------------------------------------------------------------ navigation
+  function setTab(tab, focus) {
+    ui.tab = tab
+    document.body.setAttribute("data-tab", tab)
+    var items = document.querySelectorAll(".nav-item")
+    for (var i = 0; i < items.length; i++) {
+      var on = items[i].getAttribute("data-tab") === tab
+      if (on) items[i].setAttribute("aria-current", "page"); else items[i].removeAttribute("aria-current")
+    }
+    if (tab === "feed" || (wide.matches && tab === "team")) { ui.unseen = 0; renderBadges() }
+    if (!wide.matches) window.scrollTo(0, 0)
+    try { history.replaceState(Object.assign({}, history.state || {}, { tab: tab }), "", "#" + tab) } catch (e) {}
+    if (focus) { var p = $("#pane-" + tab); if (p) p.focus && 0 }
+  }
+  document.querySelector(".nav").addEventListener("click", function (e) {
+    var b = e.target.closest(".nav-item"); if (b) setTab(b.getAttribute("data-tab"))
+  })
+  var startTab = (location.hash || "").replace("#", "")
+  if (["feed", "team", "runs", "hive"].indexOf(startTab) >= 0) setTab(startTab)
+
+  window.addEventListener("scroll", function () {
+    $("#appbar").classList.toggle("raised", window.scrollY > 4)
+    if (!wide.matches) maybeHidePill()
+  }, { passive: true })
+  $("#pane-feed").addEventListener("scroll", function () { if (wide.matches) maybeHidePill() }, { passive: true })
+
+  // ------------------------------------------------------------ header + mission
+  function waveInfo() {
+    var run = S && S.runs && S.runs[0]
+    if (!run) return null
+    var c = { ok: 0, working: 0, queued: 0, failed: 0 }
+    ;(run.members || []).forEach(function (m) { if (c[m.status] != null) c[m.status]++ })
+    return { run: run, c: c, total: (run.members || []).length, running: !run.endedAt }
+  }
+  function barHtml(c, total) {
+    if (!total) return '<div class="bar" aria-hidden="true"></div>'
+    var html = ""
+    ;["ok", "failed", "working", "queued"].forEach(function (k) {
+      if (c[k]) html += '<span class="seg-' + k + '" style="flex:' + c[k] + '"></span>'
+    })
+    return '<div class="bar" role="img" aria-label="' + c.ok + " done, " + c.working + " working, " + c.queued + " queued, " + c.failed + ' failed">' + html + "</div>"
+  }
+  function renderHeader() {
+    $("#t-title").textContent = S.title || "Swarm"
+    var sub = [S.dir, S.session].filter(Boolean).join(" · ")
+    $("#t-sub").textContent = sub || "OpenCode swarm"
+    document.title = (workingCount() ? "● " : "") + (S.title || "Swarm") + " · Team chat"
+  }
+  function workingCount() { return S ? S.members.filter(function (m) { return m.status === "working" }).length : 0 }
+  function renderMission() {
+    var w = waveInfo()
+    var goal = S.goal || ""
+    var long = goal.length > 160 || (goal.match(/\n/g) || []).length > 2
+    var pill = !w ? '<span class="pill idle">No waves yet</span>'
+      : w.running ? '<span class="pill run">' + icon("timer", "sm") + "Wave running</span>"
+      : w.c.failed ? '<span class="pill fail">' + icon("alert", "sm") + "Wave had failures</span>"
+      : '<span class="pill ok">' + icon("check", "sm") + "Wave finished</span>"
+    var html = '<div class="card mission">'
+      + '<div class="m-row"><span class="overline">Mission</span>' + pill + "</div>"
+      + (goal ? '<p class="goal' + (long && !ui.goalOpen ? " clamp" : "") + '">' + esc(goal) + "</p>"
+        + (long ? '<button type="button" class="text-btn" data-act="goal">' + (ui.goalOpen ? "Show less" : "Show full mission") + "</button>" : "")
+        : '<p class="goal empty">No mission set yet. The lead posts the goal when it starts a wave.</p>')
+    if (w) {
+      var st = parseT(w.run.startedAt), en = parseT(w.run.endedAt)
+      html += barHtml(w.c, w.total)
+        + '<div class="legend">'
+        + '<span><i class="dot seg-ok"></i><b>' + w.c.ok + "</b> done</span>"
+        + '<span><i class="dot seg-working" style="animation:none"></i><b>' + w.c.working + "</b> working</span>"
+        + '<span><i class="dot seg-queued"></i><b>' + w.c.queued + "</b> queued</span>"
+        + (w.c.failed ? '<span><i class="dot seg-failed"></i><b>' + w.c.failed + "</b> failed</span>" : "")
+        + '<span class="elapsed" title="Wave elapsed time">' + icon("timer", "sm")
+        + (w.running ? '<span data-since="' + st + '"></span>' : "<span>" + esc(fmtDur(en - st)) + "</span>") + "</span>"
+        + "</div>"
+    }
+    html += '<div class="stats">' + statsHtml() + "</div></div>"
+    setHtml($("#mission"), html, "mission")
+  }
+  function statsHtml() {
+    var tok = S.tokens || {}
+    return stat(S.members.length, "members", S.concurrency ? "max " + S.concurrency + " at once" : "")
+      + stat(workingCount(), "working")
+      + stat(S.head || 0, "messages")
+      + stat(fmtTok((tok.input || 0) + (tok.output || 0)), "tokens", "in " + fmtTok(tok.input) + " · out " + fmtTok(tok.output))
+  }
+  function stat(v, k, extra) {
+    return '<div class="stat"' + (extra ? ' title="' + esc(extra) + '"' : "") + '><div class="v">' + esc(v) + '</div><div class="k">' + esc(k) + (extra ? '<span class="x"> · ' + esc(extra) + "</span>" : "") + "</div></div>"
+  }
+
+  // ------------------------------------------------------------ feed
+  function feedChips() {
+    var names = {}
+    S.members.forEach(function (m) { names[m.name] = m.status })
+    S.board.forEach(function (r) { if (r.agent !== "lead" && !(r.agent in names)) names[r.agent] = "gone" })
+    var fails = S.board.filter(function (r) { return isFail(r.text) }).length
+    var html = chip("All", ui.agent === null && !ui.failOnly, 'data-agent=""')
+      + chip(icon("alert", "sm") + "<span>Failures</span>" + (fails ? ' <span class="n">' + fails + "</span>" : ""), ui.failOnly, 'data-fail="1"', "danger", true)
+      + chip('<span class="mini" style="background:var(--primary);color:var(--on-primary)">L</span><span>Lead</span>', ui.agent === "lead", 'data-agent="lead"', "", true)
+    Object.keys(names).forEach(function (n) {
+      html += chip('<span class="mini' + (names[n] === "working" ? " work" : "") + '" style="--h:' + hue(n) + '">' + esc(initials(n)) + "</span><span>" + esc(n) + "</span>", ui.agent === n, 'data-agent="' + esc(n) + '"', "", true)
+    })
+    setHtml($("#feed-chips"), html, "feedchips")
+  }
+  function chip(label, on, attrs, cls, raw) {
+    return '<button type="button" class="chip ' + (cls || "") + '" aria-pressed="' + (on ? "true" : "false") + '" ' + attrs + ">" + (raw ? label : "<span>" + esc(label) + "</span>") + "</button>"
+  }
+  function matchesRow(r) {
+    if (ui.failOnly && !isFail(r.text)) return false
+    if (ui.agent) {
+      if (ui.agent === "lead") { if (r.agent !== "lead" && r.to !== "lead") return false }
+      else if (r.agent !== ui.agent && r.to !== ui.agent && !(r.agent === "lead" && r.to === "@all")) return false
+    }
+    if (ui.q) {
+      var q = ui.q.toLowerCase()
+      if ((r.text + " " + r.agent + " " + (r.to || "")).toLowerCase().indexOf(q) < 0) return false
+    }
+    return true
+  }
+  function toChip(to, from) {
+    if (!to) return ""
+    if (to === "@all") return '<span class="to all"><span>→ everyone</span></span>'
+    if (to === "lead") return '<span class="to"><span>→ lead</span></span>'
+    return '<button type="button" class="to" data-open="' + esc(to) + '" aria-label="Open ' + esc(to) + '"><span>→ ' + esc(to) + "</span></button>"
+  }
+  function bubbleHtml(r, opts) {
+    opts = opts || {}
+    var t = parseT(r.time), lead = r.agent === "lead"
+    var fail = isFail(r.text), done = !fail && isDone(r.text)
+    var text = fail || done ? stripPrefix(r.text) : String(r.text || "")
+    var long = text.length > 420 || (text.match(/\n/g) || []).length > 7
+    var key = (opts.scope || "f") + r.seq
+    var open = !!ui.expanded[key]
+    var m = lead ? null : memberByName(r.agent)
+    var cls = "msg" + (lead ? " lead" : "") + (fail ? " fail" : "") + (done ? " done" : "")
+    var meta = lead
+      ? '<span class="who">Lead</span>' + toChip(r.to) + '<span class="time">' + esc(fmtClock(t)) + "</span>"
+      : '<span class="who">' + esc(r.agent) + "</span>"
+        + (m ? '<span class="role">' + esc(m.role) + "</span>" : "") + toChip(r.to) + '<span class="time">' + esc(fmtClock(t)) + "</span>"
+    return '<div class="' + cls + '" data-seq="' + esc(r.seq) + '">'
+      + (lead ? "" : avatar(r.agent, { button: !opts.noOpen }))
+      + '<div class="msg-body"><div class="meta">' + meta + "</div>"
+      + '<div class="bubble">'
+      + (fail ? '<div class="tag bad">' + icon("alert", "sm") + "Failed</div>" : done ? '<div class="tag ok">' + icon("check", "sm") + "Done</div>" : "")
+      + '<div class="txt' + (long && !open ? " clamp" : "") + '">' + esc(text) + "</div>"
+      + (long ? '<button type="button" class="text-btn" data-more="' + esc(key) + '" aria-expanded="' + open + '">' + (open ? "Show less" : "Show more · " + fmtTok(text.length) + " chars") + "</button>" : "")
+      + "</div></div></div>"
+  }
+  function typingHtml(m) {
+    var a = m.activity, txt = a && a.text ? a.text : "working"
+    var st = parseT(m.startedAt)
+    return '<div class="msg typing" data-typing="' + esc(m.name) + '">'
+      + avatar(m.name, { button: true, pulse: true })
+      + '<div class="msg-body"><div class="meta"><span class="who">' + esc(m.name) + '</span><span class="role">' + esc(m.role) + "</span>"
+      + '<span>is working' + (isNaN(st) ? "" : ' · <span class="time" data-since="' + st + '"></span>') + "</span></div>"
+      + '<div class="bubble"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="act' + (/^\$/.test(txt) ? " mono" : "") + '">' + esc(txt) + "</span></div>"
+      + (m.task ? '<div class="subline">' + esc(m.task) + "</div>" : "")
+      + "</div></div>"
+  }
+  function renderFeed() {
+    feedChips()
+    var rows = S.board.filter(matchesRow)
+    if (ui.newestFirst) rows = rows.slice().reverse()
+    var typers = ui.failOnly || ui.q ? [] : S.members.filter(function (m) {
+      return m.status === "working" && (!ui.agent || ui.agent === m.name || ui.agent === "lead")
+    })
+    var html = "", prevT = null, prevDay = null
+    var typingBlock = typers.map(typingHtml).join("")
+    if (ui.newestFirst) html += typingBlock
+    rows.forEach(function (r) {
+      var t = parseT(r.time)
+      if (!isNaN(t)) {
+        var dk = dayKey(t)
+        if (prevDay !== dk || (prevT != null && Math.abs(prevT - t) > 15 * 60000)) {
+          html += '<div class="sep"><span>' + esc(fmtDay(t) + " · " + fmtClock(t)) + "</span></div>"
+        }
+        prevDay = dk; prevT = t
+      }
+      html += bubbleHtml(r)
+    })
+    if (!ui.newestFirst) html += typingBlock
+    if (!rows.length && !typers.length) {
+      html = S.board.length
+        ? emptyHtml("search", "No matching messages", "Try another word or clear the filters.")
+        : emptyHtml("chat", "No messages yet", "When the lead hands out tasks, the conversation with its members shows up here.")
+    } else if ((S.head || 0) > S.board.length && !ui.q && !ui.agent && !ui.failOnly) {
+      var n = '<div class="note">Showing the latest ' + S.board.length + " of " + S.head + " messages</div>"
+      html = ui.newestFirst ? html + n : n + html
+    }
+    var feed = $("#feed")
+    var sc = wide.matches ? $("#pane-feed") : document.scrollingElement
+    var top = sc.scrollTop, beforeH = feed.offsetHeight
+    if (setHtml(feed, html, "feed") && ui.newestFirst && top > 120) {
+      // keep the reader's place when new rows land above
+      sc.scrollTop = top + (feed.offsetHeight - beforeH)
+    }
+  }
+  function emptyHtml(ic, h, p) {
+    return '<div class="empty"><div class="art">' + icon(ic) + "</div><h3>" + esc(h) + "</h3><p>" + esc(p) + "</p></div>"
+  }
+
+  var qT = 0
+  $("#feed-q").addEventListener("input", function (e) {
+    clearTimeout(qT); var v = e.target.value
+    $("#feed-clear").hidden = !v
+    qT = setTimeout(function () { ui.q = v.trim(); if (S) renderFeed() }, 120)
+  })
+  $("#feed-clear").addEventListener("click", function () { $("#feed-q").value = ""; ui.q = ""; this.hidden = true; $("#feed-q").focus(); if (S) renderFeed() })
+  $("#sort-btn").addEventListener("click", function () {
+    ui.newestFirst = !ui.newestFirst
+    var lbl = ui.newestFirst ? "Newest first" : "Oldest first"
+    this.setAttribute("aria-pressed", String(ui.newestFirst)); this.setAttribute("aria-label", lbl); this.title = lbl
+    this.innerHTML = icon(ui.newestFirst ? "sort-new" : "sort-old", "sm")
+    snack(lbl); if (S) renderFeed()
+  })
+  $("#feed-chips").addEventListener("click", function (e) {
+    var b = e.target.closest(".chip"); if (!b) return
+    if (b.hasAttribute("data-fail")) ui.failOnly = !ui.failOnly
+    else { var a = b.getAttribute("data-agent"); ui.agent = a ? (ui.agent === a ? null : a) : null; if (!a) ui.failOnly = false }
+    renderFeed()
+  })
+
+  // new-message pill + badges
+  function feedScrolled() { return (wide.matches ? $("#pane-feed").scrollTop : window.scrollY) > 240 }
+  function maybeHidePill() { if (!feedScrolled()) { ui.pillNew = 0; $("#newpill").hidden = true } }
+  $("#newpill").addEventListener("click", function () {
+    var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    var sc = wide.matches ? $("#pane-feed") : window
+    if (!ui.newestFirst) { var fd = $("#feed"); sc.scrollTo({ top: wide.matches ? fd.scrollHeight : document.body.scrollHeight, behavior: reduce ? "auto" : "smooth" }) }
+    else sc.scrollTo({ top: 0, behavior: reduce ? "auto" : "smooth" })
+    ui.pillNew = 0; this.hidden = true
+  })
+  function trackNew() {
+    var last = S.board.length ? S.board[S.board.length - 1].seq : 0
+    if (ui.seenSeq == null) { ui.seenSeq = last; return }
+    var fresh = S.board.filter(function (r) { return r.seq > ui.seenSeq }).length
+    ui.seenSeq = Math.max(ui.seenSeq, last)
+    if (!fresh) return
+    var viewingFeed = ui.tab === "feed" || (wide.matches && ui.tab === "team")
+    if (!viewingFeed) ui.unseen += fresh
+    else if (feedScrolled() && ui.newestFirst) {
+      ui.pillNew += fresh
+      var p = $("#newpill"); p.querySelector("span").textContent = ui.pillNew + " new message" + (ui.pillNew > 1 ? "s" : ""); p.hidden = false
+    }
+  }
+  function renderBadges() {
+    var bf = $("#badge-feed"), bt = $("#badge-team")
+    bf.hidden = !ui.unseen; bf.textContent = ui.unseen > 99 ? "99+" : String(ui.unseen)
+    var w = workingCount(); bt.hidden = !w; bt.textContent = String(w)
+    bt.setAttribute("aria-label", w + " working"); bf.setAttribute("aria-label", ui.unseen + " new messages")
+  }
+
+  // ------------------------------------------------------------ team
+  var ORDER = { working: 0, failed: 1, idle: 2 }
+  function renderTeam() {
+    var ms = S.members
+    var counts = { all: ms.length, working: 0, idle: 0, failed: 0 }
+    ms.forEach(function (m) { if (counts[m.status] != null) counts[m.status]++ })
+    $("#team-sub").textContent = ms.length ? ms.length + " member" + (ms.length > 1 ? "s" : "") + (S.concurrency ? " · up to " + S.concurrency + " at once" : "") : ""
+    var tok = S.tokens || {}
+    setHtml($("#totals"), stat(ms.length, "members") + stat(counts.working, "working") + stat(S.head || 0, "messages") + stat(fmtTok((tok.input || 0) + (tok.output || 0)), "tokens", "in " + fmtTok(tok.input) + " · out " + fmtTok(tok.output)), "totals")
+    var chipsHtml = ["all", "working", "idle", "failed"].map(function (k) {
+      var label = k === "all" ? "All" : k[0].toUpperCase() + k.slice(1)
+      return chip("<span>" + label + '</span> <span class="n">' + counts[k] + "</span>", ui.teamFilter === k, 'data-tf="' + k + '"', k === "failed" ? "danger" : "", true)
+    }).join("")
+    setHtml($("#team-chips"), chipsHtml, "teamchips")
+    var q = ui.teamQ.toLowerCase()
+    var list = ms.filter(function (m) {
+      if (ui.teamFilter !== "all" && m.status !== ui.teamFilter) return false
+      if (q && (m.name + " " + m.role + " " + (m.task || "") + " " + (m.model || "")).toLowerCase().indexOf(q) < 0) return false
+      return true
+    }).sort(function (a, b) { return (ORDER[a.status] - ORDER[b.status]) || (parseT(b.last) - parseT(a.last)) || a.name.localeCompare(b.name) })
+    var html = list.map(memberRow).join("")
+    if (!ms.length) html = emptyHtml("team", "No members yet", "The lead hires members when it starts a wave. They will appear here with their live status.")
+    else if (!list.length) html = emptyHtml("search", "No one matches", "Try another name or status.")
+    setHtml($("#team"), html, "team")
+  }
+  function statusChip(m) {
+    if (m.status === "working") return '<span class="st working">Working' + (parseT(m.startedAt) ? ' · <span data-since="' + parseT(m.startedAt) + '"></span>' : "") + "</span>"
+    if (m.status === "failed") return '<span class="st failed">' + icon("alert", "sm") + "Failed</span>"
+    return '<span class="st idle">Idle</span>'
+  }
+  function memberRow(m) {
+    var lines = ""
+    if (m.status === "working") {
+      var a = m.activity && m.activity.text ? m.activity.text : "working"
+      lines += '<span class="m-line now"><span class="' + (/^\$/.test(a) ? "mono" : "") + '">● ' + esc(a) + "</span></span>"
+    }
+    if (m.task) lines += '<span class="m-line"><b>Task</b> ' + esc(m.task) + "</span>"
+    if (m.status !== "working" && m.summary) lines += '<span class="m-line"><b>' + (m.status === "failed" ? "Error" : "Result") + "</b> " + esc(stripPrefix(m.summary)) + "</span>"
+    var sub = [m.role, m.runs + " run" + (m.runs === 1 ? "" : "s"), m.model, m.status !== "working" && m.ms != null ? "last " + fmtDur(m.ms) : null].filter(Boolean).join(" · ")
+    return '<button type="button" class="member ' + esc(m.status) + '" data-open="' + esc(m.name) + '">'
+      + avatar(m.name, { size: "lg", status: m.status, pulse: m.status === "working" })
+      + '<span class="m-main"><span class="m-top"><span class="m-name">' + esc(m.name) + "</span>" + statusChip(m) + "</span>"
+      + '<span class="m-sub">' + esc(sub) + "</span>" + lines + "</span></button>"
+  }
+  $("#team-chips").addEventListener("click", function (e) { var b = e.target.closest(".chip"); if (!b) return; ui.teamFilter = b.getAttribute("data-tf"); renderTeam() })
+  $("#team-q").addEventListener("input", function (e) { ui.teamQ = e.target.value.trim(); if (S) renderTeam() })
+
+  // ------------------------------------------------------------ runs
+  function renderRuns() {
+    var runs = S.runs || []
+    $("#runs-sub").textContent = runs.length ? runs.length + " recent wave" + (runs.length > 1 ? "s" : "") : ""
+    if (!runs.length) return setHtml($("#runs"), emptyHtml("runs", "No waves yet", "Each time the lead sends members out together, the wave and its results land here."), "runs")
+    var html = runs.map(function (run, i) {
+      var c = { ok: 0, working: 0, queued: 0, failed: 0 }, ms = run.members || []
+      ms.forEach(function (m) { if (c[m.status] != null) c[m.status]++ })
+      var st = parseT(run.startedAt), en = parseT(run.endedAt), running = !run.endedAt
+      var pill = running ? '<span class="pill run">Running</span>' : c.failed ? '<span class="pill fail">' + c.failed + " failed</span>" : '<span class="pill ok">All done</span>'
+      return '<article class="run' + (running ? " current" : "") + '">'
+        + '<div class="m-row"><span class="run-meta">' + esc(fmtWhen(st)) + " · "
+        + (running ? 'running <span data-since="' + st + '"></span>' : "took " + esc(fmtDur(en - st))) + " · " + ms.length + " member" + (ms.length === 1 ? "" : "s") + "</span>" + pill + "</div>"
+        + (run.goal ? '<p class="goal clamp">' + esc(run.goal) + "</p>" : "")
+        + barHtml(c, ms.length)
+        + '<div class="run-members">' + ms.map(function (m) {
+          var label = { ok: "Done", failed: "Failed", working: "Working", queued: "Queued" }[m.status] || m.status
+          return '<button type="button" class="rm" data-open="' + esc(m.name) + '">' + avatar(m.name)
+            + '<span class="nm">' + esc(m.name) + "<small>" + esc(m.role) + "</small></span>"
+            + '<span class="st ' + esc(m.status) + '">' + esc(label) + "</span>"
+            + '<span class="ms">' + (m.ms != null ? esc(fmtDur(m.ms)) : "—") + "</span></button>"
+        }).join("") + "</div></article>"
+    }).join("")
+    setHtml($("#runs"), html, "runs")
+  }
+
+  // ------------------------------------------------------------ hive
+  function renderHive() {
+    var ms = S.members, n = ms.length
+    var inter = S.interactions || []
+    var activeCount = inter.filter(function (w) { return w.active }).length
+    $("#hive-sub").textContent = n ? activeCount + " live wire" + (activeCount === 1 ? "" : "s") : ""
+    var size = 400, cx = 200, cy = 200
+    var nodeR = n <= 10 ? 22 : n <= 20 ? 16 : 11
+    var pos = { lead: { x: cx, y: cy } }
+    // place members on concentric rings
+    var rings = [], left = n, R = n <= 10 ? 140 : 92
+    while (left > 0) {
+      var cap = Math.max(6, Math.floor((2 * Math.PI * R) / (nodeR * 2 + (n <= 20 ? 26 : 10))))
+      var take = Math.min(cap, left)
+      rings.push({ R: R, k: take }); left -= take; R += nodeR * 2 + (n <= 20 ? 34 : 18)
+    }
+    var maxR = rings.length ? rings[rings.length - 1].R : 140
+    var scale = maxR > 165 ? 165 / maxR : 1
+    var idx = 0
+    rings.forEach(function (ring, ri) {
+      for (var j = 0; j < ring.k; j++) {
+        var ang = -Math.PI / 2 + (j / ring.k) * Math.PI * 2 + (ri % 2 ? Math.PI / ring.k : 0)
+        var m = ms[idx++]
+        pos[m.name] = { x: cx + Math.cos(ang) * ring.R * scale, y: cy + Math.sin(ang) * ring.R * scale }
+      }
+    })
+    var r = Math.max(8, nodeR * scale)
+    // merge directions
+    var pairs = {}
+    inter.forEach(function (w) {
+      var key = [w.from, w.to].sort().join("\u0000")
+      var p = pairs[key] || (pairs[key] = { a: w.from, b: w.to, count: 0, active: false, last: NaN, dirs: {} })
+      p.count += w.count || 0; p.active = p.active || !!w.active
+      var lt = parseT(w.last); if (!(lt <= p.last)) p.last = lt
+      p.dirs[w.from + "→" + w.to] = w.count || 0
+    })
+    var edges = "", pk = Object.keys(pairs)
+    pk.sort(function (a, b) { return (pairs[a].active ? 1 : 0) - (pairs[b].active ? 1 : 0) })
+    pk.forEach(function (k) {
+      var p = pairs[k], A = pos[p.a], B = pos[p.b]
+      if (!A || !B) return
+      var wdt = Math.min(7, 1.5 + Math.log2(1 + p.count))
+      edges += '<line class="edge' + (p.active ? " active" : "") + '" x1="' + A.x.toFixed(1) + '" y1="' + A.y.toFixed(1) + '" x2="' + B.x.toFixed(1) + '" y2="' + B.y.toFixed(1) + '" stroke-width="' + wdt.toFixed(1) + '"/>'
+    })
+    var nodes = '<g class="node lead" role="img" aria-label="Lead"><circle class="body" cx="' + cx + '" cy="' + cy + '" r="' + (r + 10) + '"/><text class="init" x="' + cx + '" y="' + cy + '" font-size="' + (r * .9) + '">Lead</text></g>'
+    ms.forEach(function (m) {
+      var P = pos[m.name], label = Array.from(m.name)
+      var short = label.length > 11 ? label.slice(0, 10).join("") + "…" : m.name
+      nodes += '<g class="node ' + esc(m.status) + '" tabindex="0" role="button" data-open="' + esc(m.name) + '" aria-label="' + esc(m.name + ", " + m.role + ", " + m.status) + '">'
+        + "<title>" + esc(m.name + " · " + m.role + " · " + m.status) + "</title>"
+        + '<circle cx="' + P.x.toFixed(1) + '" cy="' + P.y.toFixed(1) + '" r="' + Math.max(r + 4, 14) + '" fill="transparent"/>'
+        + (m.status === "working" ? '<circle class="halo" cx="' + P.x.toFixed(1) + '" cy="' + P.y.toFixed(1) + '" r="' + (r + 3) + '"/>' : "")
+        + '<circle class="body" cx="' + P.x.toFixed(1) + '" cy="' + P.y.toFixed(1) + '" r="' + r + '"/>'
+        + '<text x="' + P.x.toFixed(1) + '" y="' + P.y.toFixed(1) + '" font-size="' + (r * .72).toFixed(1) + '">' + esc(initials(m.name)) + "</text>"
+        + (n <= 20 ? '<text class="lbl" x="' + P.x.toFixed(1) + '" y="' + (P.y + r + 11).toFixed(1) + '" font-size="11">' + esc(short) + "</text>" : "")
+        + "</g>"
+    })
+    var svg = '<svg class="hive-svg" viewBox="0 0 ' + size + " " + size + '" role="group" aria-label="Who talks to whom">' + edges + nodes + "</svg>"
+    var legend = '<div class="hive-legend"><span><i class="a"></i>live wire</span><span><i></i>past talk</span><span>thicker = more messages</span><span>tap a member to open</span></div>'
+    var wires = pk.map(function (k) { return pairs[k] }).sort(function (a, b) { return (b.active - a.active) || (b.last - a.last) || (b.count - a.count) })
+    var wl = wires.map(function (p) {
+      var other = p.a === "lead" ? p.b : p.b === "lead" ? p.a : p.b
+      var d1 = p.dirs[p.a + "→" + p.b] || 0, d2 = p.dirs[p.b + "→" + p.a] || 0
+      return '<button type="button" class="wire" data-open="' + esc(other) + '"><span class="livedot' + (p.active ? " on" : "") + '"></span>'
+        + '<span class="pair"><b>' + esc(p.a) + "</b> ⇄ <b>" + esc(p.b) + "</b></span>"
+        + '<span class="c">' + d1 + " → · ← " + d2 + (isNaN(p.last) ? "" : " · " + esc(ago(p.last))) + "</span></button>"
+    }).join("")
+    var html = n || wires.length
+      ? '<div class="hive-wrap"><div class="hive-card">' + svg + legend + '</div><div><div class="section-title" style="margin-top:4px">Wires · ' + wires.length + "</div>"
+        + '<div class="wires">' + (wl || '<div class="note">No messages exchanged yet.</div>') + "</div></div></div>"
+      : emptyHtml("hive", "The hive is empty", "Members appear around the lead as soon as they are hired, with live wires while they talk.")
+    setHtml($("#hive"), html, "hive")
+  }
+  $("#hive").addEventListener("keydown", function (e) {
+    var g = e.target.closest && e.target.closest(".node[data-open]")
+    if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openMember(g.getAttribute("data-open"), g) }
+  })
+
+  // ------------------------------------------------------------ member sheet
+  var sheet = $("#sheet"), scrim = $("#scrim"), opener = null
+  function openMember(name, from) {
+    if (!name || name === "lead" || name === "@all") return
+    var already = !!ui.sheet
+    ui.sheet = name; ui.detail = null; ui.detailErr = null; ui.detailSig = ""
+    opener = from || document.activeElement
+    lastHtml.sheetHead = lastHtml.sheetBody = null
+    renderSheet()
+    $("#sheet-body").scrollTop = 0
+    if (!already) {
+      sheet.hidden = false; scrim.hidden = false
+      document.body.style.overflow = "hidden"
+      requestAnimationFrame(function () { requestAnimationFrame(function () { sheet.classList.add("show"); scrim.classList.add("show") }) })
+      try { history.pushState({ sheet: name, tab: ui.tab }, "", location.hash || "#" + ui.tab) } catch (e) {}
+    }
+    setTimeout(function () { var c = $("#sh-close"); if (c) c.focus() }, 60)
+    fetchDetail()
+  }
+  function closeSheet(fromPop) {
+    if (!ui.sheet) return
+    ui.sheet = null
+    sheet.classList.remove("show"); scrim.classList.remove("show")
+    sheet.style.transform = ""
+    document.body.style.overflow = ""
+    var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    setTimeout(function () { if (!ui.sheet) { sheet.hidden = true; scrim.hidden = true } }, reduce ? 0 : 300)
+    if (!fromPop && history.state && history.state.sheet) { try { history.back() } catch (e) {} }
+    if (opener && document.contains(opener)) opener.focus()
+    else { var again = opener && opener.getAttribute && document.querySelector('[data-open="' + CSS.escape(opener.getAttribute("data-open") || "") + '"]'); if (again) again.focus() }
+  }
+  window.addEventListener("popstate", function () { if (ui.sheet) closeSheet(true) })
+  scrim.addEventListener("click", function () { closeSheet() })
+  document.addEventListener("keydown", function (e) {
+    if (!ui.sheet) return
+    if (e.key === "Escape") { e.preventDefault(); closeSheet() }
+    else if (e.key === "Tab") {
+      var f = sheet.querySelectorAll('button, [href], input, [tabindex]:not([tabindex="-1"])')
+      if (!f.length) return
+      var first = f[0], last = f[f.length - 1]
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
+    }
+  })
+  // drag to dismiss from the handle / header area
+  ;(function () {
+    var top = $("#sheet-top"), y0 = null, dy = 0
+    top.addEventListener("pointerdown", function (e) { if (e.target.closest("button")) return; y0 = e.clientY; dy = 0; top.setPointerCapture(e.pointerId); sheet.style.transition = "none" })
+    top.addEventListener("pointermove", function (e) { if (y0 == null) return; dy = Math.max(0, e.clientY - y0); sheet.style.transform = "translateY(" + dy + "px)" })
+    function end() { if (y0 == null) return; y0 = null; sheet.style.transition = ""; sheet.style.transform = ""; if (dy > 110) closeSheet() }
+    top.addEventListener("pointerup", end); top.addEventListener("pointercancel", end)
+  })()
+
+  function fetchDetail() {
+    var name = ui.sheet; if (!name) return
+    ui.lastFetch = Date.now()
+    fetch("api/member?name=" + encodeURIComponent(name), { cache: "no-store" }).then(function (r) {
+      if (r.status === 404) return { __gone: true }
+      if (!r.ok) throw new Error("HTTP " + r.status)
+      return r.json()
+    }).then(function (d) {
+      if (ui.sheet !== name) return
+      if (d && d.__gone) { ui.detail = null; ui.detailErr = "gone" } else { ui.detail = d; ui.detailErr = null }
+      renderSheet()
+    }).catch(function () {
+      if (ui.sheet !== name) return
+      ui.detailErr = "net"; renderSheet()
+    })
+  }
+  function memberSig(m) { return m ? [m.status, m.runs, m.last, m.finishedAt, m.task, m.activity && m.activity.text].join("|") : "" }
+  function maybeRefetch() {
+    if (!ui.sheet) return
+    var sig = memberSig(memberByName(ui.sheet)) + "|" + S.head
+    if (sig !== ui.detailSig && Date.now() - ui.lastFetch > 1500) { ui.detailSig = sig; fetchDetail() }
+    else renderSheet()
+  }
+  function renderSheet() {
+    var name = ui.sheet; if (!name) return
+    var live = memberByName(name) || {}
+    var d = ui.detail || {}
+    var m = {}
+    ;["role", "model", "status", "runs", "created", "task", "startedAt", "finishedAt", "ms", "tokens", "activity"].forEach(function (k) { m[k] = live[k] !== undefined ? live[k] : d[k] })
+    if (d.task && (!live.task || d.task.length >= live.task.length)) m.task = d.task
+    var status = m.status || (ui.detailErr === "gone" ? "retired" : "idle")
+    var sub = [m.role, m.model].filter(Boolean).join(" · ")
+    var head = avatar(name, { size: "xl", status: m.status, pulse: m.status === "working" })
+      + '<div class="sh-titles"><h2 id="sh-name">' + esc(name) + "</h2>"
+      + '<div class="m-sub">' + esc(sub || "member") + '</div><div style="margin-top:6px">'
+      + (m.status ? statusChip(m) : '<span class="st idle">' + esc(status) + "</span>") + "</div></div>"
+      + '<button type="button" class="icon-btn" id="sh-close" aria-label="Close">' + icon("close") + "</button>"
+    setHtml($("#sh-head"), head, "sheetHead")
+
+    var body = ""
+    if (ui.detailErr === "gone") body += '<div class="warnbox">This member has retired. Showing what the dashboard last knew.</div>'
+    if (ui.detailErr === "net") body += '<div class="warnbox">Could not load full details right now. Retrying with the next update.</div>'
+    if (m.status === "working") {
+      var a = m.activity && m.activity.text ? m.activity.text : "working", st = parseT(m.startedAt)
+      body += '<div class="now-card"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="act' + (/^\$/.test(a) ? " mono" : "") + '">' + esc(a) + "</span>"
+        + (isNaN(st) ? "" : '<span class="el" data-since="' + st + '"></span>') + "</div>"
+    }
+    var tk = m.tokens || {}
+    body += '<div class="grid">'
+      + stat(m.runs != null ? m.runs : "—", "runs")
+      + stat(fmtTok(tk.input), "tokens in")
+      + stat(fmtTok(tk.output), "tokens out")
+      + stat(m.ms != null ? fmtDur(m.ms) : "—", "last turn")
+      + stat(fmtWhen(parseT(m.startedAt)), "started")
+      + stat(m.status === "working" ? "running" : fmtWhen(parseT(m.finishedAt)), "finished")
+      + "</div>"
+    body += '<div class="block"><div class="block-h"><h3>Task</h3></div><div class="body">' + (m.task ? esc(m.task) : '<span style="opacity:.7">No task yet.</span>') + "</div></div>"
+    if (!ui.detail && !ui.detailErr) {
+      body += '<div class="block"><div class="block-h"><h3>Last report</h3></div><div class="skel" style="width:90%"></div><div class="skel" style="width:70%"></div><div class="skel" style="width:80%"></div></div>'
+    } else {
+      var rep = d.report || (ui.detailErr ? live.summary : "") || ""
+      var failed = /^\s*FAILED:/i.test(rep)
+      body += '<div class="block report' + (failed ? " fail" : "") + '"><div class="block-h"><h3>' + (failed ? "Last report · failed" : "Last report") + "</h3>"
+        + (rep ? '<button type="button" class="tonal-btn" data-copy="1">' + icon("copy", "sm") + "Copy</button>" : "") + "</div>"
+        + '<div class="body" id="sh-report">' + (rep ? esc(rep) : '<span style="opacity:.7;font-family:var(--font)">No report yet' + (m.status === "working" ? " — still working." : ".") + "</span>") + "</div></div>"
+      var rows = (d.board || []).slice().reverse()
+      body += '<div class="section-title">Messages' + (rows.length ? " · " + rows.length : "") + "</div>"
+      body += rows.length ? '<div class="chat">' + rows.map(function (r) { return bubbleHtml(r, { scope: "s", noOpen: true }) }).join("") + "</div>"
+        : '<div class="note">No messages to or from ' + esc(name) + " yet.</div>"
+      var foot = [d.session ? "session " + d.session : null, m.created ? "joined " + fmtWhen(parseT(m.created)) : null].filter(Boolean).join(" · ")
+      if (foot) body += '<div class="note" style="overflow-wrap:anywhere">' + esc(foot) + "</div>"
+    }
+    var sb = $("#sheet-body"), top = sb.scrollTop
+    if (setHtml(sb, body, "sheetBody")) sb.scrollTop = top
+    tick()
+  }
+  sheet.addEventListener("click", function (e) {
+    if (e.target.closest("#sh-close")) return closeSheet()
+    if (e.target.closest("[data-copy]")) return copyReport()
+  })
+  function copyReport() {
+    var txt = (ui.detail && ui.detail.report) || ""
+    if (!txt) return
+    function fallback() {
+      var ta = document.createElement("textarea"); ta.value = txt; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0"
+      sheet.appendChild(ta); ta.select()
+      var ok = false; try { ok = document.execCommand("copy") } catch (e) {}
+      ta.remove(); snack(ok ? "Report copied" : "Copy failed — select the text instead")
+    }
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(txt).then(function () { snack("Report copied") }, fallback)
+    else fallback()
+  }
+
+  // global delegation: open member, expand messages, mission toggle
+  document.addEventListener("click", function (e) {
+    var more = e.target.closest("[data-more]")
+    if (more) { var k = more.getAttribute("data-more"); ui.expanded[k] = !ui.expanded[k]; if (k[0] === "s") renderSheet(); else renderFeed(); return }
+    if (e.target.closest('[data-act="goal"]')) { ui.goalOpen = !ui.goalOpen; renderMission(); return }
+    var o = e.target.closest("[data-open]")
+    if (o && !sheet.contains(o)) { e.preventDefault(); openMember(o.getAttribute("data-open"), o) }
+  })
+
+  // ------------------------------------------------------------ ticking clocks
+  function tick() {
+    var now = serverNow(), els = document.querySelectorAll("[data-since]")
+    for (var i = 0; i < els.length; i++) {
+      var t = +els[i].getAttribute("data-since")
+      var v = isNaN(t) ? "" : fmtDur(Math.max(0, now - t))
+      if (els[i].textContent !== v) els[i].textContent = v
+    }
+  }
+  setInterval(tick, 1000)
+
+  // ------------------------------------------------------------ apply state
+  function normalize(s) {
+    s = s || {}
+    return {
+      title: s.title || "", session: s.session || "", dir: s.dir || "", goal: s.goal || "",
+      head: +s.head || 0, now: s.now, updated: s.updated, tokens: s.tokens || { input: 0, output: 0 },
+      concurrency: s.concurrency || 0,
+      members: Array.isArray(s.members) ? s.members.filter(function (m) { return m && m.name != null }).map(function (m) {
+        return Object.assign({ role: "", runs: 0, status: "idle", tokens: { input: 0, output: 0 } }, m, { name: String(m.name) })
+      }) : [],
+      board: Array.isArray(s.board) ? s.board.filter(Boolean).map(function (r) { return Object.assign({}, r, { agent: String(r.agent == null ? "?" : r.agent), text: String(r.text == null ? "" : r.text) }) }) : [],
+      interactions: Array.isArray(s.interactions) ? s.interactions.filter(Boolean) : [],
+      runs: Array.isArray(s.runs) ? s.runs.filter(Boolean) : []
+    }
+  }
+  function applyState(raw) {
+    S = normalize(raw)
+    var nt = parseT(S.now); if (!isNaN(nt)) skew = nt - Date.now()
+    trackNew()
+    renderHeader(); renderMission(); renderFeed(); renderTeam(); renderRuns(); renderHive(); renderBadges()
+    maybeRefetch()
+    tick()
+  }
+  window.swarmRender = applyState // test hook
+
+  // ------------------------------------------------------------ connection
+  var es = null, pollT = 0, staleT = 0, conn = "connecting"
+  function setConn(c) {
+    conn = c
+    var el = $("#conn"); el.className = "conn " + c
+    el.querySelector("span").textContent = { live: "Live", reconnecting: "Reconnecting", offline: "Offline", connecting: "Connecting" }[c]
+    el.setAttribute("aria-label", "Connection: " + c)
+  }
+  function poll() {
+    clearTimeout(pollT)
+    fetch("api/state", { cache: "no-store" }).then(function (r) { if (!r.ok) throw 0; return r.json() }).then(function (s) {
+      applyState(s); if (conn !== "live") setConn("reconnecting")
+      if (conn !== "live") pollT = setTimeout(poll, 2000)
+    }).catch(function () { setConn("offline"); pollT = setTimeout(poll, 2000) })
+  }
+  function armStale() {
+    clearTimeout(staleT)
+    staleT = setTimeout(function () { if (conn === "live") { setConn("reconnecting"); poll() } }, 12000)
+  }
+  function connect() {
+    if (!window.EventSource) { poll(); return }
+    try { if (es) es.close() } catch (e) {}
+    es = new EventSource("api/events")
+    es.addEventListener("open", function () { setConn("live"); clearTimeout(pollT); armStale() })
+    es.addEventListener("state", function (e) {
+      var s; try { s = JSON.parse(e.data) } catch (err) { return }
+      if (conn !== "live") setConn("live")
+      clearTimeout(pollT); armStale(); applyState(s)
+    })
+    es.addEventListener("error", function () {
+      if (conn === "live" || conn === "connecting") setConn("reconnecting")
+      poll()
+      if (es.readyState === 2) setTimeout(connect, 5000)
+    })
+  }
+  fetch("api/state", { cache: "no-store" }).then(function (r) { return r.ok ? r.json() : null }).then(function (s) { if (s && !S) applyState(s) }).catch(function () {})
+  connect()
+  wide.addEventListener ? wide.addEventListener("change", function () { if (S) applyState(S) }) : 0
+})()
+</script>
+</body>
+</html>

@@ -236,13 +236,84 @@ function oneLine(value: string, max = 300): string {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat
 }
 
-const UI_PAGE = (() => {
-  try {
-    return readFileSync(new URL("./ui.html", import.meta.url), "utf8")
-  } catch {
-    return "<!doctype html><title>Swarm</title><p>ui.html is missing next to index.ts.</p>"
+const DESIGNS = [
+  { id: "mission-control", name: "Mission Control", blurb: "Calm ops console: roster table, run timeline, radial hive, log board." },
+  { id: "material-feed", name: "Team Chat", blurb: "Material 3, light/dark. The board reads like a group chat." },
+  { id: "spatial-hive", name: "Living Hive", blurb: "Full-screen hive graph with live wires, pan and zoom." },
+  { id: "kanban-board", name: "Work Board", blurb: "Queued / Working / Done / Failed columns, swipeable on phone." },
+  { id: "editorial-terminal", name: "Terminal", blurb: "Monospace, keyboard-first, command palette (Ctrl/Cmd+K)." },
+] as const
+const DEFAULT_DESIGN = "mission-control"
+const DESIGN_IDS = new Set<string>(DESIGNS.map((design) => design.id))
+
+const UI_PAGES: Map<string, string> = (() => {
+  const pages = new Map<string, string>()
+  for (const design of DESIGNS) {
+    try {
+      pages.set(design.id, readFileSync(new URL(`./ui/${design.id}.html`, import.meta.url), "utf8"))
+    } catch {}
   }
+  return pages
 })()
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!)
+}
+
+/** Picks the design for a request: ?ui=<id>, then the swarm_ui cookie, then the configured default. */
+function pickDesign(query: string | null, cookie: string | undefined, fallback: string): string {
+  if (query && DESIGN_IDS.has(query)) return query
+  const match = /(?:^|;\s*)swarm_ui=([a-z-]+)/.exec(cookie ?? "")
+  if (match && DESIGN_IDS.has(match[1])) return match[1]
+  return DESIGN_IDS.has(fallback) ? fallback : DEFAULT_DESIGN
+}
+
+// A small, self-contained design switcher injected into every design: a tab on the left
+// edge that opens a sheet listing all designs. Isolated in a shadow root so no design's
+// CSS can touch it (and it touches none of theirs).
+function switcherScript(current: string): string {
+  const list = JSON.stringify(DESIGNS.map((design) => ({ id: design.id, name: design.name, blurb: design.blurb })))
+  return `<script>(()=>{const D=${list},cur=${JSON.stringify(current)};
+const host=document.createElement("div");host.id="swarm-design-switcher";host.style.cssText="position:fixed;left:0;top:0;width:0;height:0;z-index:2147483000";
+const r=host.attachShadow({mode:"open"});
+r.innerHTML='<style>:host{all:initial}*{box-sizing:border-box;font:500 14px/1.35 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}'+
+'.tab{position:fixed;left:0;top:50%;transform:translateY(-50%);display:flex;align-items:center;justify-content:center;width:28px;height:56px;border:1px solid rgba(127,127,127,.35);border-left:0;border-radius:0 10px 10px 0;background:rgba(30,30,34,.72);color:#fff;cursor:pointer;opacity:.55;padding:0;backdrop-filter:blur(6px)}'+
+'.tab:hover,.tab:focus-visible{opacity:1;outline:2px solid #8ab4f8}'+
+'.tab svg{width:14px;height:14px}.veil{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none}.veil.on{display:block}'+
+'.sheet{position:fixed;left:50%;bottom:0;transform:translate(-50%,100%);width:min(440px,100vw);max-height:85vh;overflow:auto;background:#fff;color:#16161a;border-radius:16px 16px 0 0;padding:16px 16px calc(16px + env(safe-area-inset-bottom));transition:transform .2s ease;box-shadow:0 -8px 30px rgba(0,0,0,.3)}'+
+'.sheet.on{transform:translate(-50%,0)}@media (prefers-color-scheme:dark){.sheet{background:#1d1d22;color:#ececf1}.opt{border-color:#33333b}.opt small{color:#a0a0ab}}'+
+'@media (prefers-reduced-motion:reduce){.sheet{transition:none}}h2{margin:0 0 10px;font-size:16px;font-weight:650}'+
+'.opt{display:flex;flex-direction:column;gap:2px;width:100%;min-height:52px;text-align:left;padding:10px 12px;margin:0 0 8px;border:1px solid #e2e2e8;border-radius:12px;background:transparent;color:inherit;cursor:pointer;text-decoration:none}'+
+'.opt b{font-weight:650}.opt small{font-size:12.5px;color:#5c5c66}.opt.cur{border:2px solid #4f7cff}.opt:focus-visible{outline:2px solid #4f7cff}</style>'+
+'<button class="tab" aria-label="Switch dashboard design" title="Switch design"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></button>'+
+'<div class="veil"></div><div class="sheet" role="dialog" aria-label="Dashboard design"><h2>Dashboard design</h2></div>';
+const sheet=r.querySelector(".sheet"),veil=r.querySelector(".veil");
+for(const d of D){const a=document.createElement("a");a.className="opt"+(d.id===cur?" cur":"");a.href="./?ui="+d.id;
+const b=document.createElement("b");b.textContent=d.name+(d.id===cur?"  \u2713":"");const s=document.createElement("small");s.textContent=d.blurb;a.append(b,s);sheet.append(a)}
+const open=v=>{sheet.classList.toggle("on",v);veil.classList.toggle("on",v);if(v)sheet.querySelector(".opt")?.focus()};
+r.querySelector(".tab").onclick=()=>open(true);veil.onclick=()=>open(false);
+r.addEventListener("keydown",e=>{if(e.key==="Escape"){e.stopPropagation();open(false)}});
+const add=()=>document.body.appendChild(host);document.body?add():addEventListener("DOMContentLoaded",add)})()</script>`
+}
+
+function renderDesign(id: string): string {
+  const page = UI_PAGES.get(id) ?? UI_PAGES.get(DEFAULT_DESIGN)
+  if (!page) return "<!doctype html><title>Swarm</title><p>The ui/ folder is missing next to index.ts.</p>"
+  const script = switcherScript(UI_PAGES.has(id) ? id : DEFAULT_DESIGN)
+  const at = page.lastIndexOf("</body>")
+  return at === -1 ? page + script : page.slice(0, at) + script + page.slice(at)
+}
+
+function designsPage(current: string): string {
+  const items = DESIGNS.map(
+    (design) =>
+      `<a href="./?ui=${design.id}"${design.id === current ? ' class="cur"' : ""}><b>${escapeHtml(design.name)}${design.id === current ? " ✓" : ""}</b><small>${escapeHtml(design.blurb)}</small></a>`,
+  ).join("")
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Swarm · designs</title>
+<style>body{margin:0;font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:Canvas;color:CanvasText}main{max-width:520px;margin:0 auto;padding:24px 16px}h1{font-size:20px;margin:0 0 4px}p{margin:0 0 16px;opacity:.7}
+a{display:flex;flex-direction:column;gap:2px;padding:14px;margin:0 0 10px;border:1px solid color-mix(in srgb,CanvasText 18%,transparent);border-radius:14px;color:inherit;text-decoration:none;min-height:56px}a.cur{border:2px solid #4f7cff}small{opacity:.7}</style></head>
+<body><main><h1>Dashboard designs</h1><p>Pick one. Your choice is remembered in this browser.</p>${items}</main></body></html>`
+}
 
 function launchBrowser(url: string): string {
   const candidates: Array<[string, string[]]> = [
@@ -341,6 +412,7 @@ export default Plugin.define({
     const options: any = ctx.options ?? {}
     const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 20 * 60 * 1000
     const concurrency = Number(options.concurrency) > 0 ? Number(options.concurrency) : 4
+    const defaultDesign = typeof options.ui === "string" ? options.ui : DEFAULT_DESIGN
 
     const root = ctx.location.directory
     const swarmRoot = join(root, ".swarm")
@@ -701,14 +773,19 @@ export default Plugin.define({
                 void push()
                 return
               }
-              if (path === "/" || path === "/index.html") {
-                response.writeHead(200, {
+              if (path === "/" || path === "/index.html" || path === "/designs") {
+                const design = pickDesign(url.searchParams.get("ui"), request.headers.cookie, defaultDesign)
+                const headers: Record<string, string> = {
                   "content-type": "text/html; charset=utf-8",
                   "cache-control": "no-store",
                   "x-content-type-options": "nosniff",
                   "referrer-policy": "no-referrer",
-                })
-                response.end(UI_PAGE)
+                }
+                if (url.searchParams.get("ui") === design) {
+                  headers["set-cookie"] = `swarm_ui=${design}; Path=/; Max-Age=31536000; SameSite=Strict`
+                }
+                response.writeHead(200, headers)
+                response.end(path === "/designs" ? designsPage(design) : renderDesign(design))
                 return
               }
               if (path === "/favicon.ico") {

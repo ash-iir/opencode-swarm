@@ -212,7 +212,7 @@ test("dashboard server: state, member detail, host check, live events", async ()
 
   const page = await get(port, "/")
   assert.equal(page.status, 200)
-  assert.match(page.body, /<title>Swarm<\/title>/)
+  assert.match(page.body, /swarm-design-switcher/)
 
   const empty = JSON.parse((await get(port, "/api/state")).body)
   assert.equal(empty.members.length, 0)
@@ -269,4 +269,47 @@ test("dashboard server: state, member detail, host check, live events", async ()
 
   await cleanup()
   await assert.rejects(get(port, "/api/state"))
+})
+
+test("dashboard designs: all five served, switcher injected, choice remembered", async () => {
+  const dir = await tempDir()
+  const { tools, cleanup } = await boot(dir)
+  const port = (await call(tools, "swarm_ui", {}, LEAD)).metadata.port
+  const ids = ["mission-control", "material-feed", "spatial-hive", "kanban-board", "editorial-terminal"]
+  const bodies = new Set()
+  for (const id of ids) {
+    const res = await get(port, `/?ui=${id}`)
+    assert.equal(res.status, 200)
+    assert.match(String(res.headers["set-cookie"]), new RegExp(`swarm_ui=${id};`))
+    assert.match(res.body, /swarm-design-switcher/)
+    assert.equal(res.body.match(/id="swarm-design-switcher"|host.id="swarm-design-switcher"/g).length, 1)
+    assert.ok(res.body.indexOf("swarm-design-switcher") < res.body.lastIndexOf("</body>"), "switcher sits inside body")
+    bodies.add(res.body)
+  }
+  assert.equal(bodies.size, 5, "each design is a different page")
+
+  const remembered = await get(port, "/", { cookie: "swarm_ui=kanban-board" })
+  assert.equal(remembered.body, await get(port, "/?ui=kanban-board").then((r) => r.body))
+  assert.equal(remembered.headers["set-cookie"], undefined)
+
+  const bogus = await get(port, "/?ui=../../etc/passwd", { cookie: "swarm_ui=<x>" })
+  assert.equal(bogus.status, 200)
+  assert.equal(bogus.headers["set-cookie"], undefined)
+  assert.equal(bogus.body, (await get(port, "/?ui=mission-control")).body, "unknown design falls back to the default")
+
+  const picker = await get(port, "/designs", { cookie: "swarm_ui=spatial-hive" })
+  assert.equal(picker.status, 200)
+  for (const id of ids) assert.match(picker.body, new RegExp(`\\?ui=${id}`))
+  assert.match(picker.body, /class="cur"><b>Living Hive/)
+  await cleanup()
+})
+
+test("dashboard design default comes from plugin options", async () => {
+  const dir = await tempDir()
+  const env = makeContext(dir, { options: { ui: "editorial-terminal" } })
+  const cleanup = await plugin.setup(env.ctx)
+  const port = (await call(env.tools, "swarm_ui", {}, LEAD)).metadata.port
+  const page = await get(port, "/")
+  assert.equal(page.body, (await get(port, "/?ui=editorial-terminal")).body)
+  await cleanup()
 })

@@ -71,25 +71,35 @@ Optional per-member model override: `provider/model` or `provider/model#variant`
 }
 ```
 
-Plugin options: `timeoutMs` (default 20 min per member turn) and `concurrency`
-(default 4 parallel members; total members are unlimited).
+Plugin options: `timeoutMs` (default 20 min per member turn), `concurrency`
+(default 4 parallel members; total members are unlimited) and `ui` (default
+dashboard design, see below).
 
 ## Dashboard
 
 `/swarm` is a plugin command: it starts a local web dashboard on `127.0.0.1` and
-opens it in Chrome directly — no model turn, no prompt, no tokens. It shows:
+opens it in Chrome directly — no model turn, no prompt, no tokens.
 
-- **Mission** with a live progress bar for the current wave (done / working / queued / failed).
-- **Stats**: members, how many are working right now, board messages and tokens used.
-- **Hive graph** with animated wires (lead → member, member → lead, member ↔ member).
-  Tap a node to trace its wires and filter the board to it; large hives get a second ring.
-- **Members**: role, model, runs, last turn time, tokens, the current task and a live
-  activity line (`tool · edit`, `$ npm test`, `thinking`) taken from OpenCode's event stream.
-  Tap a member to open its detail sheet: current/last task, the full last report
-  (with copy buttons) and its messages.
-- **Runs**: the latest waves with each member's result and duration.
-- **Board**: search (`/` focuses it), per-member filter chips, long messages collapse with
-  "show more", failed rows are marked.
+It ships with **five designs**, all built from scratch on the same live data. Switch
+with the small tab on the left edge of the screen, or open `/designs`. Your choice is
+remembered in the browser (cookie); `/?ui=<id>` opens one directly.
+
+| id | Design | Feel |
+| --- | --- | --- |
+| `mission-control` (default) | Mission Control | Calm ops console: roster table, run timeline bars, radial hive, log board |
+| `material-feed` | Team Chat | Material 3, light/dark: the board reads like a group chat, working members "typing" |
+| `spatial-hive` | Living Hive | Full-screen hive graph, live wires with particles, pan / pinch-zoom |
+| `kanban-board` | Work Board | Queued / Working / Done / Failed columns, swipeable on phone |
+| `editorial-terminal` | Terminal | Monospace, keyboard-first, command palette (Ctrl/Cmd+K), markdown reports |
+
+Set the default with the plugin option `"ui": "kanban-board"`.
+
+Every design shows the mission and live wave progress, totals (members, working,
+messages, tokens), every member's task and live activity (`tool · edit`, `$ npm test`,
+`thinking`, taken from OpenCode's event stream), a member detail view with the full task
+and last report (copy button) and its messages, the hive of who talks to whom, recent
+runs, and the shared board with search and filters. All are single offline HTML files
+in `ui/`, mobile-first and checked at 360 px, 390 px and desktop widths.
 
 Updates are pushed over Server-Sent Events (`/api/events`), with automatic fallback
 to polling `/api/state` every 2 s; the header pill shows LIVE / RECONNECTING / OFFLINE.
