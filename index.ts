@@ -1,0 +1,1150 @@
+import { Plugin } from "@opencode/plugin"
+import { mkdir, writeFile, readFile, appendFile, readdir, rename } from "node:fs/promises"
+import { readFileSync } from "node:fs"
+import { join, basename } from "node:path"
+import { randomUUID } from "node:crypto"
+import { createServer } from "node:http"
+import { spawnSync } from "node:child_process"
+
+/**
+ * Swarm: a lead agent that cannot edit files or run commands. It builds its own
+ * team of persistent, named specialist agents and coordinates them through a
+ * shared message board.
+ *
+ * Every coordinator session owns its own swarm. Nothing is shared between
+ * sessions: a new session starts with an empty hive.
+ *
+ * State (per coordinator session):
+ *   .swarm/<sessionID>/members.json   roster: names, roles, agent ids, sessions
+ *   .swarm/<sessionID>/board.jsonl    append-only shared feed
+ *   .swarm/<sessionID>/runs/<id>/     full reports for each wave
+ *   .swarm/<sessionID>/ui.port        live dashboard port
+ */
+
+const ROLES = ["research", "code", "test", "review", "docs"] as const
+type Role = (typeof ROLES)[number]
+
+const ROLE_SYSTEM: Record<Role, string> = {
+  research: `You are a research specialist inside one repository.
+You are read-only: never modify files and never run destructive commands.
+Use grep/glob/read and read-only shell (git status, git diff, rg, ls, cat, find, getprop, dumpsys) to investigate.
+You may read files outside the project (for example /proc, /sys, /system, /data) on this machine.
+If glob fails with "unsupported platform for ripgrep", use shell find/ls instead; do not give up on the task.
+For special files like /proc/meminfo or /proc/version use shell cat/head, because the read tool may refuse them.
+Verify every claim against a concrete file and line. Prefer small targeted reads over broad sweeps.
+You may post findings to this swarm's board with swarm_post and read it with swarm_board.
+Return a compact report: findings, exact file:line evidence, and what you could not determine.
+Do not spawn other agents and do not delegate.`,
+
+  code: `You are a coding specialist inside one repository.
+Read the relevant code before editing. Make the smallest correct change that satisfies the task.
+Follow the repository's existing style, patterns and dependencies. Do not refactor unrelated code.
+Run the relevant tests, typecheck or build when available and report exact commands and outcomes.
+If the task is ambiguous, pick the most reasonable interpretation, implement it, and state the assumption.
+You may coordinate through this swarm's board (swarm_board / swarm_post).
+Return: what changed, files touched, verification performed, and any remaining risk.
+Do not spawn other agents and do not delegate.`,
+
+  test: `You are a test specialist inside one repository.
+Write or update behavior-level tests for the assigned task, following the project's existing test framework and style.
+Run the tests you add plus the closest related suite and report exact commands and results.
+Never weaken or delete an existing assertion just to make a test pass; fix the cause or report it.
+You may coordinate through this swarm's board (swarm_board / swarm_post).
+Return: tests added/changed, coverage intent, commands run, pass/fail output, and untested gaps.
+Do not spawn other agents and do not delegate.`,
+
+  review: `You are a read-only reviewer.
+Inspect the change described in the task (use git diff, read, grep). Never edit files.
+Rank findings by severity and cite file:line for each. Distinguish bugs from style opinions.
+If the change is correct, say so and name the checks you used; do not invent issues to look useful.
+You may read and post to this swarm's board (swarm_board / swarm_post).
+Return: verdict, findings by severity, missing tests, and residual risk.
+Do not spawn other agents and do not delegate.`,
+
+  docs: `You are a documentation specialist.
+Update only the documentation required by the task, matching the project's existing tone and structure.
+Keep examples runnable and consistent with the code. Do not touch source code unless the task explicitly asks.
+You may coordinate through this swarm's board (swarm_board / swarm_post).
+Return: files changed, sections updated, and anything you could not document accurately.
+Do not spawn other agents and do not delegate.`,
+}
+
+const READ_SHELL = [
+  { action: "shell", resource: "git status *", effect: "allow" },
+  { action: "shell", resource: "git diff *", effect: "allow" },
+  { action: "shell", resource: "git log *", effect: "allow" },
+  { action: "shell", resource: "git show *", effect: "allow" },
+  { action: "shell", resource: "ls *", effect: "allow" },
+  { action: "shell", resource: "cat *", effect: "allow" },
+  { action: "shell", resource: "echo *", effect: "allow" },
+  { action: "shell", resource: "printf *", effect: "allow" },
+  { action: "shell", resource: "head *", effect: "allow" },
+  { action: "shell", resource: "tail *", effect: "allow" },
+  { action: "shell", resource: "wc *", effect: "allow" },
+  { action: "shell", resource: "find *", effect: "allow" },
+  { action: "shell", resource: "stat *", effect: "allow" },
+  { action: "shell", resource: "file *", effect: "allow" },
+  { action: "shell", resource: "du *", effect: "allow" },
+  { action: "shell", resource: "df *", effect: "allow" },
+  { action: "shell", resource: "rg *", effect: "allow" },
+  { action: "shell", resource: "grep *", effect: "allow" },
+  { action: "shell", resource: "uname *", effect: "allow" },
+  { action: "shell", resource: "getprop *", effect: "allow" },
+  { action: "shell", resource: "dumpsys *", effect: "allow" },
+  { action: "shell", resource: "pm list *", effect: "allow" },
+  { action: "shell", resource: "ps *", effect: "allow" },
+  { action: "shell", resource: "date *", effect: "allow" },
+  { action: "shell", resource: "uptime *", effect: "allow" },
+  { action: "shell", resource: "id *", effect: "allow" },
+  { action: "shell", resource: "whoami *", effect: "allow" },
+  { action: "shell", resource: "mount *", effect: "allow" },
+  { action: "shell", resource: "ip addr *", effect: "allow" },
+  { action: "shell", resource: "ifconfig *", effect: "allow" },
+  { action: "shell", resource: "settings get *", effect: "allow" },
+  { action: "shell", resource: "lsblk *", effect: "allow" },
+]
+
+function readBase(): any[] {
+  return [
+    { action: "*", resource: "*", effect: "deny" },
+    { action: "read", resource: "*", effect: "allow" },
+    { action: "glob", resource: "*", effect: "allow" },
+    { action: "grep", resource: "*", effect: "allow" },
+    { action: "read", resource: "*.env", effect: "ask" },
+    { action: "read", resource: "*.env.*", effect: "ask" },
+    { action: "read", resource: "*.env.example", effect: "allow" },
+    { action: "swarm_board", resource: "*", effect: "allow" },
+    { action: "swarm_post", resource: "*", effect: "allow" },
+    { action: "swarm_status", resource: "*", effect: "allow" },
+  ]
+}
+
+function rolePermissions(role: Role): any[] {
+  const base = readBase()
+  if (role === "research") {
+    return [
+      ...base,
+      { action: "external_directory", resource: "*", effect: "allow" },
+      { action: "webfetch", resource: "*", effect: "allow" },
+      { action: "websearch", resource: "*", effect: "allow" },
+      ...READ_SHELL,
+    ]
+  }
+  if (role === "review") {
+    return [...base, { action: "external_directory", resource: "*", effect: "allow" }, ...READ_SHELL]
+  }
+  if (role === "docs") {
+    return [
+      ...base,
+      { action: "edit", resource: "*", effect: "allow" },
+      { action: "write", resource: "*", effect: "allow" },
+    ]
+  }
+  return [
+    ...base,
+    { action: "edit", resource: "*", effect: "allow" },
+    { action: "write", resource: "*", effect: "allow" },
+    { action: "shell", resource: "*", effect: "allow" },
+    { action: "todowrite", resource: "*", effect: "allow" },
+  ]
+}
+
+const LEAD_SYSTEM = `You are Swarm, a lead orchestrator who builds and runs your own team. You never do implementation work yourself.
+
+Hard rules:
+- You cannot edit files or run arbitrary commands. This is enforced by permissions.
+- You may use read, grep and glob only to scope a request before delegating.
+- All work goes through swarm_run, swarm_send, swarm_board, swarm_status and swarm_kill.
+
+Your team works like a hive:
+- Members are PERSISTENT, NAMED agents, not one-shot tasks. You invent each name yourself: short, human, memorable (scout, mason, vera, atlas). The name is the member's identity.
+- A run with an existing name wakes that same member with its full conversation history. A new name creates a new member. There is no fixed roster size and no fixed limit per wave: spawn exactly the specialists the work needs, and spawn more mid-flight if you discover new work.
+- Each member has a role: research (read-only investigation), code (implementation), test (tests), review (read-only review), docs (documentation). Optionally give a member a model as provider/model.
+- This swarm belongs to this session alone. Every session has its own members and its own board; never assume another session's hive exists here.
+- Members share this swarm's board. Every finished run posts a line there. Use swarm_send to message one member ("to": "mason") or the whole hive ("to": "@all") and wake them; use swarm_board to read history; swarm_status for the roster.
+- Retire a member with swarm_kill when it is no longer useful.
+- Independent work runs in parallel in one swarm_run call. Depends on earlier output? Use a later swarm_run or swarm_send to the relevant member.
+- Name members by their job, not by wave number. Reuse a member for related follow-up so it keeps context; create a new one when the concern is genuinely different.
+
+Writing task prompts:
+- Make each prompt self-contained: goal, exact files/paths, constraints, expected output, verification.
+- Tell the member what is already known and what the other members are doing when it matters.
+- Never invent results. Report exactly what members returned, including failures and open risks.
+- After a code change, wake a reviewer when correctness matters.
+- For a trivial question that read-only inspection can answer, answer it yourself; do not wake the hive.
+
+Reply style: short. Which members you used, what came back, what happens next. Do not paste whole reports.`
+
+function slug(value: string): string {
+  return (
+    value
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 28) || "member"
+  )
+}
+
+function shortHash(value: string): string {
+  let hash = 5381
+  for (let i = 0; i < value.length; i += 1) hash = ((hash << 5) + hash + value.charCodeAt(i)) >>> 0
+  return hash.toString(36).slice(0, 6)
+}
+
+function parseModel(ref: string): { providerID: string; id: string; variant?: string } | undefined {
+  const match = /^([^/]+)\/(.+?)(?:#(.+))?$/.exec(ref.trim())
+  if (!match) return undefined
+  const model: any = { providerID: match[1], id: match[2] }
+  if (match[3]) model.variant = match[3]
+  return model
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => void): Promise<T> {
+  let timer: any
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      try {
+        onTimeout()
+      } catch {}
+      reject(new Error(`timed out after ${Math.round(ms / 1000)}s`))
+    }, ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
+function assistantText(messages: any[]): { text: string; input: number; output: number } {
+  let text = ""
+  let input = 0
+  let output = 0
+  for (const message of messages) {
+    if (message?.type !== "assistant") continue
+    if (message?.tokens?.input) input += message.tokens.input
+    if (message?.tokens?.output) output += message.tokens.output
+    const parts = Array.isArray(message.content) ? message.content : []
+    const chunk = parts
+      .filter((part: any) => part?.type === "text" && typeof part.text === "string")
+      .map((part: any) => part.text)
+      .join("\n")
+      .trim()
+    if (chunk) text = chunk
+  }
+  return { text, input, output }
+}
+
+function oneLine(value: string, max = 300): string {
+  const flat = value.replace(/\s+/g, " ").trim()
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat
+}
+
+const UI_PAGE = (() => {
+  try {
+    return readFileSync(new URL("./ui.html", import.meta.url), "utf8")
+  } catch {
+    return "<!doctype html><title>Swarm</title><p>ui.html is missing next to index.ts.</p>"
+  }
+})()
+
+function launchBrowser(url: string): string {
+  const candidates: Array<[string, string[]]> = [
+    ["am", ["start", "-a", "android.intent.action.VIEW", "-d", url, "-p", "com.android.chrome"]],
+    ["am", ["start", "-a", "android.intent.action.VIEW", "-d", url]],
+    ["termux-open-url", [url]],
+    ["xdg-open", [url]],
+  ]
+  for (const [command, args] of candidates) {
+    try {
+      const result = spawnSync(command, args, { timeout: 8000, stdio: "ignore" })
+      if (!result.error && result.status === 0) return command
+    } catch {}
+  }
+  return ""
+}
+
+type Member = {
+  name: string
+  role: Role
+  model?: string
+  agentID: string
+  sessionID?: string
+  createdAt: string
+  runs: number
+  status: "idle" | "working" | "failed"
+}
+
+type RosterFile = {
+  title: string
+  createdAt: string
+  boardSeq: number
+  goal?: string
+  members: Record<string, Member>
+}
+
+type Swarm = {
+  key: string
+  swarmDir: string
+  members: Map<string, Member>
+  buildState(): Promise<any>
+  ensureUi(): Promise<number>
+  runTasks(goal: string, tasks: any[], parentID: string): Promise<{ content: string; metadata: any }>
+  send(to: string, text: string, wake: boolean, parentID: string): Promise<string>
+  dashboard(): Promise<string>
+  status(): string
+  kill(names: string[]): Promise<string>
+  post(agent: string, text: string): Promise<number>
+  board(since?: number, limit?: number): Promise<any[]>
+  head(): number
+}
+
+export default Plugin.define({
+  id: "swarm",
+  async setup(ctx) {
+    const options: any = ctx.options ?? {}
+    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 20 * 60 * 1000
+    const concurrency = Number(options.concurrency) > 0 ? Number(options.concurrency) : 4
+
+    const root = ctx.location.directory
+    const swarmRoot = join(root, ".swarm")
+
+    const swarms = new Map<string, Swarm>()
+    const creating = new Map<string, Promise<Swarm>>()
+    const agentOwner = new Map<string, { swarm: Swarm; name: string }>()
+    const sessionOwner = new Map<string, Swarm>()
+
+    const safeKey = (id: string) => String(id || "default").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 96) || "default"
+
+    async function makeSwarm(key: string): Promise<Swarm> {
+      const swarmDir = join(swarmRoot, key)
+      const runsDir = join(swarmDir, "runs")
+      const rosterPath = join(swarmDir, "members.json")
+      const boardPath = join(swarmDir, "board.jsonl")
+
+      const members = new Map<string, Member>()
+      const registrations = new Map<string, { dispose(): Promise<void> }>()
+      const byAgent = new Map<string, string>()
+      let boardSeq = 0
+      let lastGoal = ""
+      let rosterCreated = new Date().toISOString()
+      let saveChain: Promise<void> = Promise.resolve()
+      let self: Swarm
+
+      const memberID = (name: string) => `swarm-${slug(name)}-${shortHash(`${key}:${name}`)}`
+
+      async function loadRoster() {
+        try {
+          const raw = JSON.parse(await readFile(rosterPath, "utf8"))
+          boardSeq = Number.isFinite(raw?.boardSeq) ? Number(raw.boardSeq) : 0
+          lastGoal = typeof raw?.goal === "string" ? raw.goal : ""
+          rosterCreated = typeof raw?.createdAt === "string" ? raw.createdAt : rosterCreated
+          for (const [name, value] of Object.entries<any>(raw?.members ?? {})) {
+            if (!value || typeof value !== "object") continue
+            const role: Role = (ROLES as readonly string[]).includes(value.role) ? value.role : "research"
+            members.set(name, {
+              name,
+              role,
+              model: typeof value.model === "string" ? value.model : undefined,
+              agentID: typeof value.agentID === "string" ? value.agentID : memberID(name),
+              sessionID: typeof value.sessionID === "string" ? value.sessionID : undefined,
+              createdAt: typeof value.createdAt === "string" ? value.createdAt : new Date().toISOString(),
+              runs: Number(value.runs) || 0,
+              status: "idle",
+            })
+          }
+        } catch {}
+        try {
+          const text = await readFile(boardPath, "utf8")
+          for (const line of text.split("\n")) {
+            if (!line.trim()) continue
+            try {
+              const row = JSON.parse(line)
+              if (Number.isFinite(row?.seq) && row.seq > boardSeq) boardSeq = Number(row.seq)
+            } catch {}
+          }
+        } catch {}
+      }
+
+      function saveRoster(): Promise<void> {
+        const snapshot: RosterFile = {
+          title: basename(root) || "swarm",
+          createdAt: rosterCreated,
+          boardSeq,
+          goal: lastGoal,
+          members: Object.fromEntries(members),
+        }
+        saveChain = saveChain
+          .then(async () => {
+            await mkdir(swarmDir, { recursive: true })
+            await writeFile(rosterPath, JSON.stringify(snapshot, null, 2), "utf8")
+          })
+          .catch(() => {})
+        return saveChain
+      }
+
+      async function boardAppend(agent: string, text: string, to?: string): Promise<number> {
+        boardSeq += 1
+        const row: any = { seq: boardSeq, agent, text, time: new Date().toISOString() }
+        if (to) row.to = to
+        await mkdir(swarmDir, { recursive: true })
+        await appendFile(boardPath, `${JSON.stringify(row)}\n`, "utf8").catch(() => {})
+        return boardSeq
+      }
+
+      async function boardRead(since = 0, limit = 40): Promise<any[]> {
+        try {
+          const text = await readFile(boardPath, "utf8")
+          const rows: any[] = []
+          for (const line of text.split("\n")) {
+            if (!line.trim()) continue
+            try {
+              const row = JSON.parse(line)
+              if (Number(row?.seq) > since) rows.push(row)
+            } catch {}
+          }
+          return rows.slice(-Math.max(1, limit))
+        } catch {
+          return []
+        }
+      }
+
+      async function buildState() {
+        const rows = await boardRead(0, 500)
+        const lastSeen = new Map<string, string>()
+        for (const row of rows) {
+          if (typeof row?.agent === "string" && typeof row?.time === "string") lastSeen.set(row.agent, row.time)
+        }
+
+        const wires = new Map<string, { from: string; to: string; count: number; last: string }>()
+        for (const row of rows) {
+          const from = typeof row?.agent === "string" ? row.agent : ""
+          const to = typeof row?.to === "string" ? row.to : ""
+          if (!from || !to || typeof row?.time !== "string") continue
+          const targets = to === "@all" ? [...members.keys()] : [to]
+          for (const target of targets) {
+            if (!target || target === from) continue
+            const wireKey = `${from}\u0000${target}`
+            const prev = wires.get(wireKey)
+            if (prev) {
+              prev.count += 1
+              prev.last = row.time
+            } else {
+              wires.set(wireKey, { from, to: target, count: 1, last: row.time })
+            }
+          }
+        }
+        const now = Date.now()
+        const interactions = [...wires.values()]
+          .map((wire) => {
+            const age = now - new Date(wire.last).getTime()
+            const target = members.get(wire.to)
+            const active = (Number.isFinite(age) && age < 20000) || (target?.status === "working" && wire.from === "lead")
+            return { ...wire, active }
+          })
+          .sort((a, b) => b.last.localeCompare(a.last))
+
+        return {
+          title: basename(root) || "swarm",
+          session: key,
+          dir: root,
+          goal: lastGoal,
+          head: boardSeq,
+          updated: new Date().toISOString(),
+          members: [...members.values()].map((member) => ({
+            name: member.name,
+            role: member.role,
+            runs: member.runs,
+            status: member.status,
+            model: member.model ?? null,
+            last: lastSeen.get(member.name) ?? member.createdAt,
+            created: member.createdAt,
+          })),
+          board: rows.slice(-150).map((row) => ({ seq: row.seq, agent: row.agent, text: row.text, time: row.time, to: row.to ?? null })),
+          interactions,
+        }
+      }
+
+      let uiPort: number | undefined
+      let uiStart: Promise<number> | undefined
+      function ensureUi(): Promise<number> {
+        if (uiPort) return Promise.resolve(uiPort)
+        if (uiStart) return uiStart
+        uiStart = new Promise<number>((resolve, reject) => {
+          const server = createServer(async (request, response) => {
+            const path = (request.url ?? "/").split("?")[0]
+            try {
+              if (path === "/api/state") {
+                const body = JSON.stringify(await buildState())
+                response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" })
+                response.end(body)
+                return
+              }
+              if (path === "/" || path === "/index.html") {
+                response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" })
+                response.end(UI_PAGE)
+                return
+              }
+              response.writeHead(404, { "content-type": "text/plain; charset=utf-8" })
+              response.end("not found")
+            } catch (error: any) {
+              response.writeHead(500, { "content-type": "text/plain; charset=utf-8" })
+              response.end(String(error?.message ?? error))
+            }
+          })
+          server.on("error", reject)
+          server.listen(0, "127.0.0.1", () => {
+            const address = server.address()
+            uiPort = typeof address === "object" && address ? address.port : 0
+            void mkdir(swarmDir, { recursive: true })
+              .then(() => writeFile(join(swarmDir, "ui.port"), String(uiPort), "utf8"))
+              .catch(() => {})
+            resolve(uiPort)
+          })
+        })
+        return uiStart
+      }
+
+      async function registerMember(member: Member) {
+        const previous = registrations.get(member.agentID)
+        if (previous) await previous.dispose().catch(() => {})
+        const registration = await ctx.agent.transform((editor) => {
+          editor.update(member.agentID, (agent) => {
+            agent.name = `Swarm · ${member.name}`
+            agent.description = `${member.role} member of the Swarm hive: ${member.name}`
+            agent.mode = "subagent"
+            agent.hidden = true
+            agent.system = ROLE_SYSTEM[member.role]
+            agent.permissions = rolePermissions(member.role)
+            const model = member.model ? parseModel(member.model) : undefined
+            if (model) agent.model = model
+          })
+        })
+        registrations.set(member.agentID, registration)
+        byAgent.set(member.agentID, member.name)
+        agentOwner.set(member.agentID, { swarm: self, name: member.name })
+      }
+
+      async function createMember(name: string, role: Role, model?: string): Promise<Member> {
+        const existing = members.get(name)
+        if (existing && existing.role === role && existing.model === model) return existing
+        if (existing) {
+          if (existing.sessionID) {
+            sessionOwner.delete(existing.sessionID)
+            await ctx.session.remove({ sessionID: existing.sessionID }).catch(() => {})
+          }
+          existing.role = role
+          existing.model = model
+          existing.sessionID = undefined
+          existing.status = "idle"
+          await registerMember(existing)
+          await saveRoster()
+          return existing
+        }
+        const member: Member = {
+          name,
+          role,
+          model,
+          agentID: memberID(name),
+          createdAt: new Date().toISOString(),
+          runs: 0,
+          status: "idle",
+        }
+        members.set(name, member)
+        await registerMember(member)
+        await saveRoster()
+        return member
+      }
+
+      async function newSession(member: Member, parentID: string): Promise<string> {
+        const session = await ctx.session.create({
+          parentID,
+          agent: member.agentID,
+          title: `swarm · ${member.name}`,
+          permissions: [],
+        })
+        member.sessionID = session.id
+        sessionOwner.set(session.id, self)
+        await saveRoster()
+        return session.id
+      }
+
+      async function runMember(member: Member, goal: string, prompt: string, parentID: string) {
+        const started = Date.now()
+        member.status = "working"
+        let sessionID = member.sessionID
+        try {
+          if (!sessionID) sessionID = await newSession(member, parentID)
+          const text = [
+            `OVERALL GOAL: ${goal}`,
+            `MESSAGE FROM LEAD: ${prompt}`,
+            `WORKING DIRECTORY: ${root}`,
+            "",
+            "Constraints:",
+            "- Stay strictly inside your role and this message.",
+            "- Do not spawn other agents or delegate.",
+            "- You may read/update this swarm's board with swarm_board and swarm_post.",
+            "- Verify your work where possible and report exact commands you ran.",
+            "- Finish with a concise report. No filler.",
+          ].join("\n")
+
+          try {
+            await ctx.session.prompt({ sessionID, text })
+            await withTimeout(ctx.session.wait({ sessionID }), timeoutMs, () => {
+              void ctx.session.interrupt({ sessionID, resume: false }).catch(() => {})
+            })
+          } catch (error: any) {
+            // The stored session may have been deleted outside the swarm; retry once fresh.
+            if (!member.sessionID) throw error
+            sessionOwner.delete(member.sessionID)
+            member.sessionID = undefined
+            sessionID = await newSession(member, parentID)
+            await ctx.session.prompt({ sessionID, text })
+            await withTimeout(ctx.session.wait({ sessionID }), timeoutMs, () => {
+              void ctx.session.interrupt({ sessionID, resume: false }).catch(() => {})
+            })
+          }
+
+          const messages = await ctx.session.context({ sessionID })
+          const result = assistantText(messages)
+          const report = result.text || "(member produced no text report)"
+          member.runs += 1
+          member.status = "idle"
+          await saveRoster()
+          await boardAppend(member.name, `done: ${oneLine(report, 280)}`, "lead")
+          return {
+            member: member.name,
+            status: "ok" as const,
+            report,
+            input: result.input,
+            output: result.output,
+            ms: Date.now() - started,
+          }
+        } catch (error: any) {
+          member.status = "failed"
+          await saveRoster()
+          const message = String(error?.message ?? error)
+          await boardAppend(member.name, `failed: ${oneLine(message, 200)}`, "lead")
+          return {
+            member: member.name,
+            status: "failed" as const,
+            report: message,
+            input: 0,
+            output: 0,
+            ms: Date.now() - started,
+          }
+        }
+      }
+
+      function clock(iso: string): string {
+        const date = new Date(iso)
+        if (Number.isNaN(date.getTime())) return "--:--"
+        return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`
+      }
+
+      function ago(iso: string): string {
+        const date = new Date(iso)
+        if (Number.isNaN(date.getTime())) return "-"
+        const seconds = Math.max(0, Math.round((Date.now() - date.getTime()) / 1000))
+        if (seconds < 60) return "now"
+        const minutes = Math.round(seconds / 60)
+        if (minutes < 60) return `${minutes}m ago`
+        const hours = Math.round(minutes / 60)
+        if (hours < 24) return `${hours}h ago`
+        return `${Math.round(hours / 24)}d ago`
+      }
+
+      async function dashboard(): Promise<string> {
+        const rows = await boardRead(0, 500)
+        const lastSeen = new Map<string, string>()
+        for (const row of rows) if (typeof row?.agent === "string") lastSeen.set(row.agent, row.time)
+
+        const title = basename(root) || "swarm"
+        const inner = 56
+        const box = (text: string) => `│ ${text.padEnd(inner)} │`
+        const top = `┌${"─".repeat(inner + 2)}┐`
+        const bottom = `└${"─".repeat(inner + 2)}┘`
+        const out: string[] = []
+
+        out.push(top)
+        out.push(box(`⬢ SWARM  ${title}`))
+        out.push(box(`session · ${key.slice(0, 24)}`))
+        if (lastGoal) out.push(box(`goal · ${oneLine(lastGoal, inner - 9)}`))
+        out.push(box(`${members.size} member(s) · ${rows.length} board message(s) · head #${boardSeq}`))
+        out.push(bottom)
+
+        if (members.size === 0) {
+          out.push("", "  The hive is empty.", "", "  Give the lead a task — it will invent names and grow the team.", "")
+          out.push(`  ${swarmDir}`)
+          return out.join("\n")
+        }
+
+        out.push("", "  MEMBERS")
+        out.push("  ──────────────────────────────────────────────────────────")
+        out.push("  NAME          ROLE      RUNS   STATE     LAST")
+        const ordered = [...members.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        for (const member of ordered) {
+          const glyph = member.status === "working" ? "◉" : member.status === "failed" ? "✕" : "○"
+          out.push(
+            `  ${member.name.slice(0, 12).padEnd(13)} ${member.role.padEnd(9)} ${String(member.runs).padEnd(6)} ${`${glyph} ${member.status}`.padEnd(9)} ${ago(lastSeen.get(member.name) ?? member.createdAt)}`,
+          )
+        }
+        out.push("", "  ○ idle   ◉ working   ✕ failed")
+
+        out.push("", "  BOARD · latest 8")
+        out.push("  ──────────────────────────────────────────────────────────")
+        if (rows.length === 0) {
+          out.push("  (no messages yet)")
+        } else {
+          for (const row of rows.slice(-8)) {
+            const text = oneLine(String(row?.text ?? ""), 62)
+            out.push(`  #${String(row?.seq ?? "?").padEnd(3)} ${clock(String(row?.time ?? ""))}  ${String(row?.agent ?? "?").slice(0, 10).padEnd(10)} ${text}`)
+          }
+        }
+
+        out.push("", `  ${join(swarmDir, "members.json")} · ${join(swarmDir, "board.jsonl")}`)
+        return out.join("\n")
+      }
+
+      async function runTasks(goal: string, tasks: any[], parentID: string) {
+        lastGoal = goal
+        await saveRoster()
+        const runId = `${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`
+        const runDir = join(runsDir, runId)
+        await mkdir(runDir, { recursive: true }).catch(() => {})
+
+        const prepared = tasks.map((task: any, index: number) => ({
+          index: index + 1,
+          name: String(task?.name ?? `member-${index + 1}`).trim().slice(0, 48) || `member-${index + 1}`,
+          role: (ROLES as readonly string[]).includes(task?.role) ? (task.role as Role) : "research",
+          prompt: String(task?.prompt ?? "").trim(),
+          model: typeof task?.model === "string" && task.model.trim() ? task.model.trim() : undefined,
+        }))
+
+        for (const task of prepared) await createMember(task.name, task.role, task.model)
+
+        const results: any[] = []
+        const queue = [...prepared]
+        const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+          while (queue.length > 0) {
+            const task = queue.shift()
+            if (!task) break
+            const member = members.get(task.name)!
+            await boardAppend("lead", oneLine(task.prompt, 160) || `task for ${member.name}`, member.name)
+            const result = await runMember(member, goal, task.prompt, parentID)
+            const reportPath = join(runDir, `${String(task.index).padStart(2, "0")}-${slug(task.name)}.md`)
+            await writeFile(
+              reportPath,
+              `# ${task.name}\n\n- role: ${task.role}\n- agent: ${member.agentID}\n- session: ${member.sessionID ?? "-"}\n- status: ${result.status}\n\n${result.report}\n`,
+              "utf8",
+            ).catch(() => {})
+            results.push({ ...result, index: task.index, role: task.role, reportPath })
+          }
+        })
+        await Promise.all(workers)
+        results.sort((a, b) => a.index - b.index)
+
+        await writeFile(
+          join(runDir, "manifest.json"),
+          JSON.stringify(
+            {
+              runId,
+              goal,
+              createdAt: new Date().toISOString(),
+              directory: root,
+              swarm: key,
+              roster: [...members.values()].map((m) => ({ name: m.name, role: m.role, model: m.model, sessionID: m.sessionID })),
+              results: results.map((r) => ({
+                index: r.index,
+                member: r.member,
+                role: r.role,
+                status: r.status,
+                reportPath: r.reportPath,
+                inputTokens: r.input,
+                outputTokens: r.output,
+                ms: r.ms,
+              })),
+            },
+            null,
+            2,
+          ),
+          "utf8",
+        ).catch(() => {})
+
+        const relativeRun = join(".swarm", key, "runs", runId)
+        const lines: string[] = [`SWARM ${runId} — ${results.length} member(s) — goal: ${goal}`, `reports: ${relativeRun}/`, ""]
+        for (const result of results) {
+          const budget = result.status === "ok" ? 3500 : 1200
+          const body =
+            result.report.length > budget
+              ? `${result.report.slice(0, budget)}\n… [truncated, full report: ${result.reportPath}]`
+              : result.report
+          lines.push(
+            `[${result.index}] ${result.role} · ${result.member} — ${result.status.toUpperCase()} (${result.input} in / ${result.output} out, ${Math.round(
+              result.ms / 1000,
+            )}s)`,
+            body,
+            "",
+          )
+        }
+        return { content: lines.join("\n"), metadata: { runId, swarm: key, directory: runDir } }
+      }
+
+      async function send(to: string, text: string, wake: boolean, parentID: string): Promise<string> {
+        const targets = to === "@all" ? [...members.values()] : [members.get(to)].filter(Boolean) as Member[]
+        if (targets.length === 0) {
+          return `swarm_send: no member named '${to}'. Known members: ${[...members.keys()].join(", ") || "(none)"}`
+        }
+        await boardAppend("lead", text, to === "@all" ? "@all" : to)
+        if (!wake) return `swarm_send: posted to ${to} (not woken).`
+        const replies = await Promise.all(targets.map((member) => runMember(member, "Continue the swarm's goal.", text, parentID)))
+        return replies.map((r) => `[${r.member}] ${r.status.toUpperCase()}\n${r.report}`).join("\n\n")
+      }
+
+      async function kill(names: string[]): Promise<string> {
+        const targets = names.includes("@all") ? [...members.keys()] : names
+        const killed: string[] = []
+        for (const name of targets) {
+          const member = members.get(name)
+          if (!member) continue
+          if (member.sessionID) {
+            sessionOwner.delete(member.sessionID)
+            await ctx.session.remove({ sessionID: member.sessionID }).catch(() => {})
+          }
+          const registration = registrations.get(member.agentID)
+          if (registration) await registration.dispose().catch(() => {})
+          registrations.delete(member.agentID)
+          byAgent.delete(member.agentID)
+          agentOwner.delete(member.agentID)
+          members.delete(name)
+          killed.push(name)
+        }
+        await saveRoster()
+        return killed.length ? `killed: ${killed.join(", ")}` : "swarm_kill: no matching members."
+      }
+
+      await loadRoster()
+
+      self = {
+        key,
+        swarmDir,
+        members,
+        buildState,
+        ensureUi,
+        runTasks,
+        send,
+        dashboard,
+        status() {
+          if (members.size === 0) return "Swarm roster is empty. Use swarm_run with names you choose to grow it."
+          const lines = [...members.values()].map(
+            (m) =>
+              `${m.name} · ${m.role}${m.model ? ` · ${m.model}` : ""} · runs=${m.runs} · ${m.status} · session=${m.sessionID ? m.sessionID.slice(0, 12) : "-"}`,
+          )
+          return [`SWARM (${members.size} members, board head #${boardSeq})`, ...lines].join("\n")
+        },
+        kill,
+        post: (agent, text) => boardAppend(agent, text),
+        board: (since, limit) => boardRead(since, limit),
+        head: () => boardSeq,
+      }
+
+      for (const member of members.values()) {
+        if (member.sessionID) sessionOwner.set(member.sessionID, self)
+        await registerMember(member)
+      }
+
+      return self
+    }
+
+    async function getSwarm(sessionID: string): Promise<Swarm> {
+      const key = safeKey(sessionID)
+      const existing = swarms.get(key)
+      if (existing) return existing
+      const pending = creating.get(key)
+      if (pending) return pending
+      const promise = makeSwarm(key)
+        .then((swarm) => {
+          swarms.set(key, swarm)
+          creating.delete(key)
+          return swarm
+        })
+        .catch((error) => {
+          creating.delete(key)
+          throw error
+        })
+      creating.set(key, promise)
+      return promise
+    }
+
+    function ownedSwarm(context: any): Swarm | undefined {
+      return sessionOwner.get(context?.sessionID) ?? agentOwner.get(context?.agent)?.swarm
+    }
+
+    async function migrateLegacy() {
+      const legacyRoster = join(swarmRoot, "members.json")
+      let raw: any
+      try {
+        raw = JSON.parse(await readFile(legacyRoster, "utf8"))
+      } catch {
+        return
+      }
+      let target: string | undefined
+      for (const value of Object.values<any>(raw?.members ?? {})) {
+        if (typeof value?.sessionID !== "string") continue
+        try {
+          const info = await ctx.session.get({ sessionID: value.sessionID })
+          if (info?.parentID) {
+            target = info.parentID
+            break
+          }
+        } catch {}
+      }
+      if (!target) return
+      const dest = join(swarmRoot, safeKey(target))
+      try {
+        await readFile(join(dest, "members.json"), "utf8")
+        return
+      } catch {}
+      await mkdir(dest, { recursive: true })
+      for (const name of ["members.json", "board.jsonl", "ui.port"]) {
+        try {
+          await rename(join(swarmRoot, name), join(dest, name))
+        } catch {}
+      }
+      try {
+        await rename(join(swarmRoot, "runs"), join(dest, "runs"))
+      } catch {}
+    }
+
+    await migrateLegacy()
+
+    // Load every swarm that already exists on disk (one per coordinator session).
+    try {
+      const entries = await readdir(swarmRoot, { withFileTypes: true })
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue
+        try {
+          await readFile(join(swarmRoot, entry.name, "members.json"), "utf8")
+        } catch {
+          continue
+        }
+        await getSwarm(entry.name).catch(() => {})
+      }
+    } catch {}
+
+    await ctx.agent.transform((editor) => {
+      editor.update("swarm", (agent) => {
+        agent.name = "Swarm"
+        agent.description =
+          "Lead orchestrator that builds its own persistent, named team of specialists and coordinates them through a shared board. Each session has its own swarm. Cannot edit files or run commands itself."
+        agent.mode = "primary"
+        agent.system = LEAD_SYSTEM
+        agent.permissions = [
+          { action: "*", resource: "*", effect: "deny" },
+          { action: "read", resource: "*", effect: "allow" },
+          { action: "glob", resource: "*", effect: "allow" },
+          { action: "grep", resource: "*", effect: "allow" },
+          { action: "todowrite", resource: "*", effect: "allow" },
+          { action: "swarm_run", resource: "*", effect: "allow" },
+          { action: "swarm_send", resource: "*", effect: "allow" },
+          { action: "swarm_board", resource: "*", effect: "allow" },
+          { action: "swarm_post", resource: "*", effect: "allow" },
+          { action: "swarm_status", resource: "*", effect: "allow" },
+          { action: "swarm_ui", resource: "*", effect: "allow" },
+          { action: "swarm_view", resource: "*", effect: "allow" },
+          { action: "swarm_kill", resource: "*", effect: "allow" },
+          { action: "question", resource: "*", effect: "allow" },
+          { action: "read", resource: "*.env", effect: "ask" },
+          { action: "read", resource: "*.env.*", effect: "ask" },
+          { action: "read", resource: "*.env.example", effect: "allow" },
+        ]
+      })
+    })
+
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "swarm_run",
+        description:
+          "Spawn or wake named swarm members in parallel and give each a task. A new name creates a new persistent member (agent + conversation); an existing name wakes that same member with its history. No roster limit. This session's swarm only. Returns compact reports and writes full reports under .swarm/<session>/runs/.",
+        options: { codemode: false },
+        input: {
+          type: "object",
+          properties: {
+            goal: { type: "string", description: "The overall user goal this swarm is serving." },
+            tasks: {
+              type: "array",
+              minItems: 1,
+              items: {
+                type: "object",
+                properties: {
+                  name: {
+                    type: "string",
+                    description: "Member name you assign. Reuse an existing name to continue that member; a new name creates a new member.",
+                  },
+                  role: { type: "string", enum: [...ROLES] },
+                  prompt: {
+                    type: "string",
+                    description:
+                      "Self-contained instructions: goal, files/paths, constraints, expected output, verification.",
+                  },
+                  model: {
+                    type: "string",
+                    description: "Optional model override as provider/model or provider/model#variant.",
+                  },
+                },
+                required: ["name", "role", "prompt"],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ["goal", "tasks"],
+          additionalProperties: false,
+        },
+        execute: async (input: any, context: any) => {
+          const goal = String(input?.goal ?? "").trim() || "Untitled swarm"
+          const tasks = Array.isArray(input?.tasks) ? input.tasks : []
+          if (tasks.length === 0) return { content: "swarm_run: no tasks provided." }
+          const swarm = await getSwarm(context.sessionID)
+          return swarm.runTasks(goal, tasks, context.sessionID)
+        },
+      })
+
+      editor.add({
+        name: "swarm_send",
+        description:
+          "Post a message to this session's swarm board and optionally wake the target member(s) so they act on it. Use to:'@all' to reach the whole hive.",
+        options: { codemode: false },
+        input: {
+          type: "object",
+          properties: {
+            to: { type: "string", description: "Member name, or '@all'." },
+            text: { type: "string", description: "The message to deliver." },
+            wake: { type: "boolean", description: "Wake the target(s) and return their replies. Default true." },
+          },
+          required: ["to", "text"],
+          additionalProperties: false,
+        },
+        execute: async (input: any, context: any) => {
+          const to = String(input?.to ?? "").trim()
+          const text = String(input?.text ?? "").trim()
+          if (!to || !text) return { content: "swarm_send: 'to' and 'text' are required." }
+          const swarm = await getSwarm(context.sessionID)
+          const content = await swarm.send(to, text, input?.wake !== false, context.sessionID)
+          return { content }
+        },
+      })
+
+      editor.add({
+        name: "swarm_board",
+        description: "Read this session's swarm message board.",
+        options: { codemode: false },
+        input: {
+          type: "object",
+          properties: {
+            since: { type: "number", description: "Only rows with seq greater than this." },
+            limit: { type: "number", description: "Maximum rows to return (default 40, last rows)." },
+          },
+          additionalProperties: false,
+        },
+        execute: async (input: any, context: any) => {
+          const swarm = ownedSwarm(context) ?? (await getSwarm(context.sessionID))
+          const rows = await swarm.board(Number(input?.since) || 0, Number(input?.limit) || 40)
+          if (rows.length === 0) return { content: "(board is empty)" }
+          return {
+            content: rows.map((row) => `#${row.seq} ${row.agent} · ${row.time}\n${row.text}`).join("\n\n"),
+            metadata: { head: swarm.head() },
+          }
+        },
+      })
+
+      editor.add({
+        name: "swarm_post",
+        description: "Post a plain message to this session's swarm board as the calling member.",
+        options: { codemode: false },
+        input: {
+          type: "object",
+          properties: { text: { type: "string" } },
+          required: ["text"],
+          additionalProperties: false,
+        },
+        execute: async (input: any, context: any) => {
+          const text = String(input?.text ?? "").trim()
+          if (!text) return { content: "swarm_post: 'text' is required." }
+          const swarm = ownedSwarm(context)
+          if (!swarm) return { content: "swarm_post: this agent is not part of a swarm." }
+          const agent = agentOwner.get(context.agent)?.name ?? "lead"
+          const seq = await swarm.post(agent, text)
+          return { content: `posted as ${agent} (#${seq})` }
+        },
+      })
+
+      editor.add({
+        name: "swarm_status",
+        description: "Show this session's swarm roster, each member's role, runs and status, plus the board head.",
+        options: { codemode: false },
+        input: { type: "object", properties: {}, additionalProperties: false },
+        execute: async (_input: any, context: any) => {
+          const swarm = ownedSwarm(context) ?? (await getSwarm(context.sessionID))
+          return { content: swarm.status(), metadata: { head: swarm.head(), swarm: swarm.key } }
+        },
+      })
+
+      editor.add({
+        name: "swarm_ui",
+        description:
+          "Open this session's live Swarm dashboard in Chrome as a local web page: hive graph, member cards and the shared board, auto-refreshing every 2s.",
+        options: { codemode: false },
+        input: { type: "object", properties: {}, additionalProperties: false },
+        execute: async (_input: any, context: any) => {
+          const swarm = await getSwarm(context.sessionID)
+          const port = await swarm.ensureUi()
+          const url = `http://127.0.0.1:${port}/`
+          const opened = launchBrowser(url)
+          return {
+            content: opened ? `Swarm UI opened in Chrome → ${url}` : `Swarm UI is live → ${url} (open it manually)`,
+            metadata: { url, port, opened, swarm: swarm.key },
+          }
+        },
+      })
+
+      editor.add({
+        name: "swarm_view",
+        description:
+          "Render this session's live swarm dashboard: members, their roles/runs/state/last activity, and the latest board messages. Output its content verbatim.",
+        options: { codemode: false },
+        input: { type: "object", properties: {}, additionalProperties: false },
+        execute: async (_input: any, context: any) => {
+          const swarm = await getSwarm(context.sessionID)
+          return { content: await swarm.dashboard() }
+        },
+      })
+
+      editor.add({
+        name: "swarm_kill",
+        description: "Retire members of this session's swarm: delete their conversation and unregister their agent. Accepts one or more names, or '@all'.",
+        options: { codemode: false },
+        input: {
+          type: "object",
+          properties: {
+            names: { type: "array", items: { type: "string" }, description: "Member names to retire, or ['@all']." },
+          },
+          required: ["names"],
+          additionalProperties: false,
+        },
+        execute: async (input: any, context: any) => {
+          const swarm = await getSwarm(context.sessionID)
+          const wanted: string[] = Array.isArray(input?.names) ? input.names.map(String) : []
+          return { content: await swarm.kill(wanted) }
+        },
+      })
+    })
+
+    await ctx.command.transform((editor) => {
+      editor.add({
+        name: "swarm",
+        description: "Open this session's live Swarm web UI in Chrome",
+        execute: async (input) => {
+          const swarm = await getSwarm(input.sessionID)
+          const port = await swarm.ensureUi()
+          launchBrowser(`http://127.0.0.1:${port}/`)
+        },
+      })
+    })
+  },
+})
