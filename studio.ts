@@ -27,6 +27,8 @@ export type StudioSettings = {
   projectsRoot: string
   /** Project folders the user opened or created from the studio. */
   projects: string[]
+  /** Folders the user forgot: hidden from the projects list until opened or created again. */
+  forgottenProjects: string[]
   theme: "auto" | "light" | "dark"
 }
 
@@ -60,8 +62,45 @@ export function sanitizeSettingsPatch(input: any): Partial<StudioSettings> {
   const perMember = int(input.maxWakesPerMember, 0, 20)
   if (perMember !== undefined) out.maxWakesPerMember = perMember
   if (typeof input.projectsRoot === "string" && isAbsolute(input.projectsRoot.trim())) out.projectsRoot = resolve(input.projectsRoot.trim())
+  if (Array.isArray(input.forgottenProjects)) out.forgottenProjects = cleanDirs(input.forgottenProjects, 200)
   if (input.theme === "auto" || input.theme === "light" || input.theme === "dark") out.theme = input.theme
   return out
+}
+
+/** Absolute, normalized, de-duplicated folder paths; keeps the newest max. */
+export function cleanDirs(input: unknown, max: number): string[] {
+  const out: string[] = []
+  for (const value of Array.isArray(input) ? input : []) {
+    if (typeof value !== "string") continue
+    const dir = value.trim()
+    if (!dir || dir.length > 4096 || !isAbsolute(dir) || dir.includes("\0")) continue
+    const clean = resolve(dir)
+    const at = out.indexOf(clean)
+    if (at !== -1) out.splice(at, 1)
+    out.push(clean)
+  }
+  return out.slice(-max)
+}
+
+/**
+ * Epoch milliseconds from a number (ms, or seconds when small), an ISO string, or the
+ * human form some environments give Date#toISOString ("Sun 2026-12-06 6:51 PM CET (UTC+01:00)").
+ */
+export function epochMs(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? (value < 1e12 ? Math.round(value * 1000) : value) : null
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : null
+  if (typeof value !== "string" || !value.trim()) return null
+  const text = value.trim()
+  if (/^\d+$/.test(text)) return epochMs(Number(text))
+  const human = /(\d{4}-\d{2}-\d{2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?.*?UTC([+-]\d{2}):?(\d{2})/i.exec(text)
+  if (human) {
+    let hour = Number(human[2])
+    if (human[5]) hour = (hour % 12) + (human[5].toUpperCase() === "PM" ? 12 : 0)
+    const t = Date.parse(`${human[1]}T${String(hour).padStart(2, "0")}:${human[3]}:${human[4] ?? "00"}${human[6]}:${human[7]}`)
+    if (Number.isFinite(t)) return t
+  }
+  const t = Date.parse(text)
+  return Number.isFinite(t) ? t : null
 }
 
 /** A project folder name the user typed: letters, digits, dot, dash, underscore, space. */
@@ -102,18 +141,16 @@ type ChatPart =
   | { type: "tool"; name: string; status: string; input: string; output: string }
   | { type: "file"; name: string }
 
-export type ChatMessage = { id: string; role: "user" | "assistant" | "system"; time: string | null; agent: string | null; model: string | null; parts: ChatPart[] }
+export type ChatMessage = { id: string; role: "user" | "assistant" | "system"; /** epoch ms */ time: number | null; agent: string | null; model: string | null; parts: ChatPart[] }
 
 function clip(value: unknown, max: number): string {
   const text = typeof value === "string" ? value : value === undefined || value === null ? "" : JSON.stringify(value)
   return text.length > max ? `${text.slice(0, max)}…` : text
 }
 
-function timeOf(value: any): string | null {
-  const raw = value?.time?.created ?? value?.time?.completed ?? value?.time ?? value?.createdAt ?? value?.created
-  if (typeof raw === "number") return new Date(raw).toISOString()
-  if (typeof raw === "string") return raw
-  return null
+function timeOf(value: any): number | null {
+  const time = value?.time
+  return epochMs(time && typeof time === "object" ? (time.created ?? time.completed) : (time ?? value?.createdAt ?? value?.created))
 }
 
 /** Turns OpenCode session messages (any shape version) into a small, stable chat model. */
@@ -162,8 +199,10 @@ export type StudioSession = {
   title: string
   directory: string | null
   parentID: string | null
-  created: string | null
-  updated: string | null
+  /** epoch ms */
+  created: number | null
+  /** epoch ms */
+  updated: number | null
   model: string | null
   agent: string | null
   archived: boolean
@@ -208,16 +247,15 @@ function send(response: ServerResponse, status: number, value: unknown) {
 function sessionOf(info: any, deps: StudioDeps): StudioSession {
   const id = String(info?.id ?? "")
   const owner = deps.swarmRole(id)
-  const created = info?.time?.created ?? info?.created ?? null
-  const updated = info?.time?.updated ?? info?.updated ?? created
-  const iso = (v: any) => (typeof v === "number" ? new Date(v).toISOString() : typeof v === "string" ? v : null)
+  const created = epochMs(info?.time?.created ?? info?.created)
+  const updated = epochMs(info?.time?.updated ?? info?.updated) ?? created
   return {
     id,
     title: String(info?.title ?? "") || "Untitled",
     directory: info?.location?.directory ?? info?.directory ?? null,
     parentID: info?.parentID ?? null,
-    created: iso(created),
-    updated: iso(updated),
+    created,
+    updated,
     model: modelString(info?.model) ?? null,
     agent: typeof info?.agent === "string" ? info.agent : null,
     archived: !!(info?.archived ?? info?.time?.archived),
@@ -260,12 +298,17 @@ async function listSessions(deps: StudioDeps, url: URL): Promise<StudioSession[]
   return data.map((info: any) => sessionOf(info, deps))
 }
 
-async function listProjects(deps: StudioDeps): Promise<Array<{ directory: string; name: string; current: boolean; sessions: number; updated: string | null; git: boolean }>> {
+type StudioProject = { directory: string; name: string; current: boolean; sessions: number; /** epoch ms */ updated: number | null; git: boolean }
+
+async function listProjects(deps: StudioDeps): Promise<StudioProject[]> {
   const settings = deps.settings()
-  const map = new Map<string, { directory: string; name: string; current: boolean; sessions: number; updated: string | null; git: boolean }>()
-  const add = (directory: string | null | undefined, updated?: string | null) => {
+  const forgotten = new Set(settings.forgottenProjects ?? [])
+  const map = new Map<string, StudioProject>()
+  const add = (directory: string | null | undefined, updated?: number | null) => {
     if (!directory) return
-    const entry = map.get(directory) ?? { directory, name: basename(directory) || directory, current: directory === deps.directory, sessions: 0, updated: null, git: existsSync(join(directory, ".git")) }
+    const current = directory === deps.directory
+    if (!current && forgotten.has(directory)) return
+    const entry = map.get(directory) ?? { directory, name: basename(directory) || directory, current, sessions: 0, updated: null, git: existsSync(join(directory, ".git")) }
     if (updated !== undefined) {
       entry.sessions += 1
       if (updated && (!entry.updated || updated > entry.updated)) entry.updated = updated
@@ -284,7 +327,34 @@ async function listProjects(deps: StudioDeps): Promise<Array<{ directory: string
       add(s.directory, s.updated)
     }
   } catch {}
-  return [...map.values()].sort((a, b) => Number(b.current) - Number(a.current) || String(b.updated ?? "").localeCompare(String(a.updated ?? "")))
+  return [...map.values()].sort((a, b) => Number(b.current) - Number(a.current) || (b.updated ?? 0) - (a.updated ?? 0))
+}
+
+/** Drops a folder from the forgotten list (it was opened or used again). */
+async function unforget(deps: StudioDeps, directory: string) {
+  const forgotten = deps.settings().forgottenProjects ?? []
+  const clean = resolve(directory)
+  if (forgotten.includes(clean)) await deps.updateSettings({ forgottenProjects: forgotten.filter((dir) => dir !== clean) })
+}
+
+/** The model a session runs on: its own setting, else the newest assistant message's model. */
+export async function sessionModel(ctx: any, sessionID: string): Promise<string | undefined> {
+  try {
+    const raw: any = await ctx.session.get({ sessionID })
+    const info = raw?.data ?? raw
+    const model = modelString(info?.model)
+    if (model) return model
+  } catch {}
+  try {
+    const raw: any = await ctx.session.context({ sessionID })
+    const messages = Array.isArray(raw) ? raw : Array.isArray(raw?.data) ? raw.data : []
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i]
+      const model = modelString(message?.model) ?? modelString({ providerID: message?.providerID, id: message?.modelID })
+      if (model) return model
+    }
+  } catch {}
+  return undefined
 }
 
 /** Handles /api/studio/*. Returns false when the path is not a studio route. */
@@ -301,10 +371,7 @@ export async function handleStudio(request: IncomingMessage, response: ServerRes
   try {
     if (method === "GET" && route === "boot") {
       const models = await listModels(ctx)
-      let leadModel: string | null = null
-      try {
-        leadModel = modelString(((await ctx.session.get({ sessionID: deps.leadSessionID })) as any)?.model) ?? null
-      } catch {}
+      const leadModel = (await sessionModel(ctx, deps.leadSessionID)) ?? null
       send(response, 200, {
         lead: deps.leadSessionID,
         leadModel,
@@ -337,14 +404,17 @@ export async function handleStudio(request: IncomingMessage, response: ServerRes
       const input = await body(request)
       const create: any = {}
       if (typeof input.title === "string" && input.title.trim()) create.title = input.title.trim().slice(0, 200)
-      if (typeof input.directory === "string" && isAbsolute(input.directory)) create.location = { directory: input.directory }
+      if (typeof input.directory === "string" && isAbsolute(input.directory)) {
+        create.location = { directory: resolve(input.directory) }
+        await unforget(deps, input.directory)
+      }
       if (typeof input.agent === "string" && input.agent) create.agent = input.agent
       const model = modelRef(typeof input.model === "string" ? input.model : undefined)
       if (model) create.model = model
       const info: any = await ctx.session.create(create)
       const id = String(info?.id ?? "")
       if (typeof input.text === "string" && input.text.trim()) void Promise.resolve(ctx.session.prompt({ sessionID: id, text: input.text })).catch(() => {})
-      send(response, 200, { session: sessionOf({ ...info, ...create, id }, deps) })
+      send(response, 200, { session: sessionOf({ ...info, ...create, id }, deps), settings: deps.settings() })
       return true
     }
     if (method === "GET" && route === "session") {
@@ -419,20 +489,26 @@ export async function handleStudio(request: IncomingMessage, response: ServerRes
       const input = await body(request)
       const settings = deps.settings()
       let directory: string
-      if (typeof input.directory === "string" && isAbsolute(input.directory)) {
+      if (typeof input.directory === "string" && input.directory.trim() && !isAbsolute(input.directory.trim())) {
+        return send(response, 400, { error: "folder must be an absolute path" }), true
+      }
+      if (typeof input.directory === "string" && isAbsolute(input.directory.trim())) {
         // Open an existing folder as a project.
-        directory = resolve(input.directory)
+        directory = resolve(input.directory.trim())
         const info = await stat(directory).catch(() => undefined)
         if (!info?.isDirectory()) return send(response, 404, { error: "folder not found" }), true
       } else {
         const slug = projectSlug(String(input.name ?? ""))
         if (!slug) return send(response, 400, { error: "project name is required" }), true
         directory = join(settings.projectsRoot, slug)
+        // projectSlug keeps no slashes and no leading dots, so this can't leave projectsRoot; check anyway.
+        if (resolve(directory, "..") !== resolve(settings.projectsRoot)) return send(response, 400, { error: "bad project name" }), true
         if (existsSync(directory)) return send(response, 409, { error: `${directory} already exists` }), true
         await mkdir(directory, { recursive: true })
         if (input.git !== false) spawnSync("git", ["init", "-q"], { cwd: directory, timeout: 10_000 })
       }
       if (!settings.projects.includes(directory)) await deps.updateSettings({ projects: [...settings.projects, directory].slice(-50) })
+      await unforget(deps, directory)
       let session: StudioSession | null = null
       if (input.session !== false) {
         const create: any = { location: { directory }, title: typeof input.title === "string" && input.title.trim() ? input.title.trim() : basename(directory) }
@@ -442,14 +518,21 @@ export async function handleStudio(request: IncomingMessage, response: ServerRes
         session = sessionOf({ ...info, ...create, id: info?.id }, deps)
         if (typeof input.text === "string" && input.text.trim()) void Promise.resolve(ctx.session.prompt({ sessionID: session.id, text: input.text })).catch(() => {})
       }
-      send(response, 200, { project: { directory, name: basename(directory) }, session })
+      send(response, 200, { project: { directory, name: basename(directory) }, session, settings: deps.settings() })
       return true
     }
     if (method === "POST" && route === "forget-project") {
       const input = await body(request)
+      const raw = typeof input.directory === "string" ? input.directory.trim() : ""
+      if (!raw || !isAbsolute(raw)) return send(response, 400, { error: "directory must be an absolute path" }), true
+      const directory = resolve(raw)
+      if (directory === resolve(deps.directory)) return send(response, 409, { error: "the current project can't be forgotten" }), true
       const settings = deps.settings()
-      await deps.updateSettings({ projects: settings.projects.filter((dir) => dir !== input.directory) })
-      send(response, 200, { ok: true })
+      const next = await deps.updateSettings({
+        projects: settings.projects.filter((dir) => dir !== directory),
+        forgottenProjects: cleanDirs([...(settings.forgottenProjects ?? []), directory], 200),
+      })
+      send(response, 200, { ok: true, settings: next })
       return true
     }
     send(response, 404, { error: "no such studio route" })

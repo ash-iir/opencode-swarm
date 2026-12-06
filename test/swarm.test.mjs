@@ -1232,6 +1232,74 @@ test("studio API: token guard, settings, sessions, chat, projects, models", asyn
   await env.cleanup()
 })
 
+test("studio API: forgotten projects stay hidden until opened again; lead model; epoch times", async () => {
+  const dir = await tempDir()
+  const env = await boot(dir)
+  const other = join(dir, "elsewhere")
+  const { mkdir } = await import("node:fs/promises")
+  await mkdir(other, { recursive: true })
+  env.sessions.set("lead_1", { id: "lead_1", title: "lead", agent: "swarm", model: { providerID: "openai", id: "gpt-6" }, location: { directory: dir }, created: 1_700_000_000_000, messages: [] })
+  // A session living in the folder: the projects list picks the folder up from it.
+  env.sessions.set("ses_x", { id: "ses_x", title: "x", location: { directory: other }, created: 1_700_000_000_000, updated: 1_700_000_100_000, messages: [] })
+  const port = (await call(env.tools, "swarm_ui", {}, LEAD)).metadata.port
+  const token = /SWARM_TOKEN="([^"]+)"/.exec((await get(port, "/studio")).body)?.[1]
+  if (!token) return void (await env.cleanup())
+  const H = { "x-swarm-token": token }
+  await send(port, "/api/studio/settings", "POST", { projectsRoot: join(dir, "projects") }, H)
+  const bootRes = await send(port, "/api/studio/boot", "GET")
+  assert.equal(bootRes.body.leadModel, "openai/gpt-6")
+  const sessions = await send(port, "/api/studio/sessions", "GET")
+  const x = sessions.body.sessions.find((s) => s.id === "ses_x")
+  assert.equal(x.created, 1_700_000_000_000)
+  assert.equal(x.updated, 1_700_000_100_000)
+  const listed = async () => (await send(port, "/api/studio/projects", "GET")).body.projects.map((p) => p.directory)
+  assert.ok((await listed()).includes(other))
+  assert.equal((await send(port, "/api/studio/forget-project", "POST", { directory: other })).status, 403)
+  assert.equal((await send(port, "/api/studio/forget-project", "POST", { directory: "relative/path" }, H)).status, 400)
+  assert.equal((await send(port, "/api/studio/forget-project", "POST", { directory: dir }, H)).status, 409, "the current project stays")
+  const forgot = await send(port, "/api/studio/forget-project", "POST", { directory: other + "/" }, H)
+  assert.equal(forgot.status, 200)
+  assert.deepEqual(forgot.body.settings.forgottenProjects, [other])
+  assert.ok(!(await listed()).includes(other), "a forgotten folder does not come back through its sessions")
+  const saved = JSON.parse(await readFile(join(dir, "swarm-settings.json"), "utf8"))
+  assert.deepEqual(saved.forgottenProjects, [other])
+  // Settings sanitize the list: absolute paths only, de-duplicated.
+  const patched = await send(port, "/api/studio/settings", "POST", { forgottenProjects: [other, "nope", other, 5] }, H)
+  assert.deepEqual(patched.body.forgottenProjects, [other])
+  // Opening it again brings it back.
+  assert.equal((await send(port, "/api/studio/projects", "POST", { directory: "not/absolute" }, H)).status, 400)
+  assert.equal((await send(port, "/api/studio/projects", "POST", { directory: join(dir, "missing") }, H)).status, 404)
+  const opened = await send(port, "/api/studio/projects", "POST", { directory: other, session: false }, H)
+  assert.equal(opened.status, 200)
+  assert.deepEqual(opened.body.settings.forgottenProjects, [])
+  assert.ok((await listed()).includes(other))
+  // Bad names never leave projectsRoot.
+  for (const name of ["..", "../../etc", "/", "...", ""]) {
+    const res = await send(port, "/api/studio/projects", "POST", { name, git: false, session: false }, H)
+    if (res.status === 200) assert.equal(join(res.body.project.directory, ".."), (await send(port, "/api/studio/settings", "GET")).body.projectsRoot)
+    else assert.equal(res.status, 400, name)
+  }
+  await env.cleanup()
+})
+
+test("swarm state lists each member's owned paths", async () => {
+  const dir = await tempDir()
+  const env = await boot(dir, { behaviour: () => ({ delay: 400 }) })
+  const port = (await call(env.tools, "swarm_ui", {}, LEAD)).metadata.port
+  const run = call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "scene", role: "code", prompt: "p", owns: ["src/scene.tsx", "src/three/**"] }, { name: "v", role: "verify", prompt: "q" }] }, LEAD)
+  let state
+  for (let i = 0; i < 50; i++) {
+    state = JSON.parse((await get(port, "/api/state")).body)
+    if (state.members.length === 2) break
+    await sleep(40)
+  }
+  const byName = Object.fromEntries(state.members.map((m) => [m.name, m]))
+  assert.deepEqual(byName.scene.owns, ["src/scene.tsx", "src/three/**"])
+  assert.deepEqual(byName.v.owns, [])
+  await run
+  await env.cleanup()
+})
+
 test("member model: role model, then member default, then a quota fallback", async () => {
   const dir = await tempDir()
   let calls = 0

@@ -172,7 +172,16 @@ export function makeContext(directory, { options = {}, behaviour } = {}) {
       async get({ sessionID }) {
         const s = sessions.get(sessionID)
         if (!s) throw new Error("session not found")
-        return { id: s.id, parentID: s.parentID }
+        return {
+          id: s.id,
+          parentID: s.parentID,
+          title: s.title ?? s.id,
+          agent: s.agent,
+          model: s.model,
+          location: s.location ?? { directory },
+          time: { created: s.created ?? 0, updated: s.updated ?? s.created ?? 0 },
+          archived: !!s.archived,
+        }
       },
       async remove({ sessionID }) {
         sessions.delete(sessionID)

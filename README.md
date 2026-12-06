@@ -229,6 +229,23 @@ Plugin options:
 TUI options (same plugin entry, read by the TUI part): `hiveKey` (default `<leader>h`,
 `false` for none) and `toasts` (default `true`).
 
+## Swarm Studio (web app)
+
+Open the dashboard URL (`/swarm_ui` prints it, or `.swarm/ui.port`) and you get **Swarm Studio**,
+a phone-first web app for the whole OpenCode workflow:
+
+- **Chats**: every session, grouped by project; new session (project, model, first message),
+  send messages, stop, switch model, rename, archive, delete. Swarm members sit under their lead.
+- **Projects**: create a new project folder (optional `git init`) or open an existing folder.
+- **Swarm**: live wave progress, "needs you" cards, member cards with state and owned paths,
+  member detail with the full report, the board with filters and `#ref` jumps, and the hive graph.
+- **Settings**: YOLO, the model members use, a model per role, fallback models for rate limits
+  and quota, file ownership, wake caps, projects folder, theme.
+
+Settings are saved in `~/.config/opencode/swarm.json`. Writes need the page's own token,
+the server only answers on 127.0.0.1, and the page loads nothing from other hosts.
+The classic dashboards are still at `/classic` and `/designs`.
+
 ## Dashboard
 
 `/swarm` is a plugin command: it starts a local web dashboard on `127.0.0.1` and

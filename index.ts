@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto"
 import { createServer, type Server, type ServerResponse } from "node:http"
 import { spawnSync } from "node:child_process"
 import { SwarmRpc } from "./rpc.ts"
-import { handleStudio, renderStudio, modelString, isQuotaError, type StudioSettings } from "./studio.ts"
+import { handleStudio, renderStudio, isQuotaError, cleanDirs, sessionModel, type StudioSettings } from "./studio.ts"
 
 /**
  * Swarm: a lead agent that cannot edit files or run commands. It builds its own
@@ -945,6 +945,7 @@ export default Plugin.define({
       maxWakesPerMember: typeof saved?.maxWakesPerMember === "number" ? saved.maxWakesPerMember : maxWakesPerMember,
       projectsRoot: typeof saved?.projectsRoot === "string" ? saved.projectsRoot : typeof options.projectsRoot === "string" ? options.projectsRoot : dirname(ctx.location.directory),
       projects: Array.isArray(saved?.projects) ? saved.projects : [],
+      forgottenProjects: cleanDirs(saved?.forgottenProjects, 200),
       theme: saved?.theme === "light" || saved?.theme === "dark" ? saved.theme : "auto",
     }
     ownership = settings.ownership
@@ -1383,6 +1384,7 @@ export default Plugin.define({
               sessionID: member.sessionID ?? null,
               permission: member.permission ? { ...member.permission, text: permissionText(member.permission) } : null,
               needs: member.needs ?? null,
+              owns: member.owns ?? [],
             })),
           stats: {
             members: members.size,
@@ -1500,6 +1502,10 @@ export default Plugin.define({
                     "cache-control": "no-store",
                     "x-content-type-options": "nosniff",
                     "referrer-policy": "no-referrer",
+                    // The page carries the token: no framing by other sites, nothing loaded or sent off this server.
+                    "x-frame-options": "DENY",
+                    "content-security-policy":
+                      "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
                   })
                   response.end(page)
                   return
@@ -1622,9 +1628,7 @@ export default Plugin.define({
       async function registerMember(member: Member) {
         let leadModel: string | undefined
         if (settings.memberModel === "lead" && !member.model && !settings.roleModels?.[member.role]) {
-          try {
-            leadModel = modelString(((await ctx.session.get({ sessionID: key } as any)) as any)?.model)
-          } catch {}
+          leadModel = await sessionModel(ctx, key)
         }
         const previous = registrations.get(member.agentID)
         if (previous) await previous.dispose().catch(() => {})

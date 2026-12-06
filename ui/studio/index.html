@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0d0f12">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Swarm Studio</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27%3E%3Crect width=%2724%27 height=%2724%27 rx=%276%27 fill=%27%230d0f12%27/%3E%3Cpath d=%27M12 7.4 16.2 9.8v4.6L12 16.8 7.8 14.4V9.8Z%27 fill=%27%23e9a23b%27/%3E%3C/svg%3E">
+<link rel="stylesheet" href="studio.css">
+<link rel="stylesheet" href="nav.css">
+<link rel="stylesheet" href="chat.css">
+<link rel="stylesheet" href="swarm.css">
+<link rel="stylesheet" href="settings.css">
+</head>
+<body>
+<div id="app" class="app booting">
+  <div class="boot" aria-busy="true" aria-label="Loading">
+    <div class="boot-side"><div class="skeleton sk-line w60"></div><div class="skeleton sk-row"></div><div class="skeleton sk-row"></div><div class="skeleton sk-row"></div></div>
+    <div class="boot-main"><div class="boot-top"><div class="skeleton sk-pill"></div><div class="skeleton sk-line w40"></div></div><div class="boot-body"><div class="skeleton sk-bubble r"></div><div class="skeleton sk-bubble"></div><div class="skeleton sk-bubble short"></div></div></div>
+  </div>
+</div>
+<noscript><p style="padding:24px;font:15px system-ui">Swarm Studio needs JavaScript.</p></noscript>
+<script src="app.js"></script>
+<script src="nav.js"></script>
+<script src="chat.js"></script>
+<script src="swarm.js"></script>
+<script src="settings.js"></script>
+</body>
+</html>
