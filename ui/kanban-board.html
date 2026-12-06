@@ -12,6 +12,7 @@
   --text:#1c2230; --muted:#586174; --faint:#7a8395;
   --accent:#3b5bdb; --accent-soft:#e8edfd;
   --s-queued:#7a8395; --s-working:#b7791f; --s-done:#1f8a4c; --s-failed:#d0383b;
+  --s-attn:#c2410c; --s-attn-bg:#fff1e6;
   --s-queued-bg:#eef0f3; --s-working-bg:#fdf3e1; --s-done-bg:#e4f4ea; --s-failed-bg:#fde8e8;
   --r-research:#2f6bd6; --r-code:#7b4bd8; --r-test:#0b8484; --r-review:#c2346b; --r-docs:#5f7a12; --r-other:#6b7280; --r-lead:#1c2230;
   --shadow:0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(16,24,40,.06);
@@ -27,6 +28,7 @@
     --text:#e7e9ee; --muted:#a2aab8; --faint:#858ea0;
     --accent:#8ea4ff; --accent-soft:#1f2640;
     --s-queued:#9099aa; --s-working:#e3a842; --s-done:#46c07a; --s-failed:#f0686a;
+    --s-attn:#ff9f43; --s-attn-bg:#33210f;
     --s-queued-bg:#20242d; --s-working-bg:#2d2414; --s-done-bg:#14291d; --s-failed-bg:#311819;
     --r-research:#6f9cf0; --r-code:#a888f0; --r-test:#3fbcbc; --r-review:#ee6f9f; --r-docs:#a3c149; --r-other:#9aa1ad; --r-lead:#e7e9ee;
     --shadow:0 1px 2px rgba(0,0,0,.4);
@@ -94,7 +96,7 @@ button{cursor:pointer}
 
 /* ---------- board ---------- */
 .colnav{display:none}
-.cols{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;align-items:start}
+.cols{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;align-items:start}
 .col{background:var(--sunken);border:1px solid var(--border);border-radius:var(--radius);padding:8px;min-width:0}
 .col-head{display:flex;align-items:center;gap:8px;padding:4px 6px 10px;font-size:12.5px;font-weight:700}
 .col-head .n{margin-left:auto;font-size:12px;color:var(--muted);background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:1px 8px;font-variant-numeric:tabular-nums}
@@ -109,12 +111,17 @@ button{cursor:pointer}
 .card::before{content:"";position:absolute;left:0;top:10px;bottom:10px;width:3px;border-radius:0 3px 3px 0;background:var(--rc)}
 .card:hover{border-color:var(--border-strong);box-shadow:var(--shadow-lg)}
 .card:active{transform:scale(.995)}
-.card-top{display:flex;align-items:center;gap:8px;min-width:0}
+.card-top{display:flex;align-items:center;gap:6px 8px;min-width:0;flex-wrap:wrap}.card-top .name{flex:1 1 60px;min-width:60px}
 .avatar{width:22px;height:22px;border-radius:6px;background:color-mix(in srgb,var(--rc) 16%,var(--surface));color:var(--rc);display:grid;place-items:center;font-size:11px;font-weight:800;flex:none;text-transform:uppercase}
 .name{font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
 .role{font-size:11px;font-weight:650;color:var(--rc);background:color-mix(in srgb,var(--rc) 12%,transparent);border-radius:999px;padding:1px 8px;flex:none;text-transform:lowercase}
 .task{margin:7px 0 0;color:var(--text);font-size:13px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .task.none{color:var(--faint);font-style:italic}
+.attn{display:flex;align-items:flex-start;gap:6px;margin-top:8px;padding:6px 8px;border-radius:7px;background:var(--s-attn-bg);color:var(--s-attn);font-size:12px;font-weight:600;min-width:0;overflow-wrap:anywhere}
+.card.is-attn{border-color:var(--s-attn);box-shadow:0 0 0 1px var(--s-attn)}
+.st-chip{font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:999px;white-space:nowrap;background:var(--s-attn-bg);color:var(--s-attn)}
+.st-chip.info{background:var(--accent-soft);color:var(--accent)}
+.unread{font-size:11px;font-weight:700;color:var(--accent);white-space:nowrap}
 .act{display:flex;align-items:center;gap:7px;margin-top:8px;padding:6px 8px;border-radius:7px;background:var(--s-working-bg);color:var(--s-working);font-size:12px;font-family:var(--mono);min-width:0}
 .act i{width:7px;height:7px;border-radius:50%;background:currentColor;flex:none;animation:pulse 1.4s infinite}
 .act span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
@@ -396,6 +403,7 @@ var ROLES = { research:1, code:1, test:1, review:1, docs:1 };
 var COLS = [
   { k:"queued",  label:"Queued",  c:"var(--s-queued)",  dot:"" },
   { k:"working", label:"Working", c:"var(--s-working)", dot:"half" },
+  { k:"attn",    label:"Needs you", c:"var(--s-attn)",  dot:"half" },
   { k:"done",    label:"Done",    c:"var(--s-done)",    dot:"full" },
   { k:"failed",  label:"Failed",  c:"var(--s-failed)",  dot:"x" }
 ];
@@ -459,6 +467,8 @@ function hl(text, q){
 /* ---------- derived ---------- */
 function runningWave(){ var r = (S.runs || [])[0]; return r && !r.endedAt ? r : null }
 function columnOf(m, queued){
+  var st = SwarmUI.state(m);
+  if (st === "permission" || st === "needs-user" || st === "blocked") return "attn";
   if (m.status === "working") return "working";
   if (m.status === "failed") return "failed";
   if (queued[m.name]) return "queued";
@@ -467,7 +477,7 @@ function columnOf(m, queued){
   return "queued";
 }
 function buildColumns(){
-  var wave = runningWave(), queued = {}, cols = { queued:[], working:[], done:[], failed:[] }, known = {};
+  var wave = runningWave(), queued = {}, cols = { queued:[], working:[], attn:[], done:[], failed:[] }, known = {};
   if (wave) (wave.members || []).forEach(function(x){ if (x.status === "queued") queued[x.name] = 1 });
   (S.members || []).forEach(function(m){ known[m.name] = 1; cols[columnOf(m, queued)].push(m) });
   Object.keys(queued).forEach(function(n){ if (!known[n]){ var x = wave.members.filter(function(y){ return y.name === n })[0]; cols.queued.push({ name:n, role:x.role, status:"idle", ghost:true, task:null, tokens:{input:0,output:0}, runs:0 }) } });
@@ -480,17 +490,18 @@ function buildColumns(){
 
 /* ---------- mission ---------- */
 function renderMission(cols){
-  var wave = runningWave(), last = (S.runs || [])[0], src = wave || last, counts = { ok:0, working:0, queued:0, failed:0 };
-  if (src) (src.members || []).forEach(function(x){ if (counts[x.status] != null) counts[x.status]++ });
-  else { counts.ok = cols.done.length; counts.working = cols.working.length; counts.queued = cols.queued.length; counts.failed = cols.failed.length }
-  var total = counts.ok + counts.working + counts.queued + counts.failed;
-  var segs = [["ok","var(--s-done)","done"],["working","var(--s-working)","working"],["queued","var(--s-queued)","queued"],["failed","var(--s-failed)","failed"]];
+  var wave = runningWave(), last = (S.runs || [])[0], src = wave || last, counts = { ok:0, working:0, queued:0, blocked:0, failed:0 };
+  if (src) (src.members || []).forEach(function(x){ var st = SwarmUI.runStatus(x); if (counts[st] != null) counts[st]++ });
+  else { counts.ok = cols.done.length; counts.working = cols.working.length; counts.queued = cols.queued.length; counts.blocked = cols.attn.length; counts.failed = cols.failed.length }
+  var total = counts.ok + counts.working + counts.queued + counts.blocked + counts.failed;
+  var segs = [["ok","var(--s-done)","done"],["working","var(--s-working)","working"],["queued","var(--s-queued)","queued"],["blocked","var(--s-attn)","blocked"],["failed","var(--s-failed)","failed"]];
   var bar = total ? segs.map(function(s){ return counts[s[0]] ? '<span style="flex-grow:' + counts[s[0]] + ';background:' + s[1] + (s[0] === "queued" ? ';opacity:.45' : '') + '" title="' + counts[s[0]] + ' ' + s[2] + '"></span>' : "" }).join("") : '<span class="empty"></span>';
   var waveChip = wave
     ? '<span class="wave run"><i></i>Wave running · ' + tickSpan(wave.startedAt) + '</span>'
-    : last ? '<span class="wave">' + IC[last.members && last.members.some(function(x){ return x.status === "failed" }) ? "failed" : "ok"] + 'Last wave ' + fmtDur((ts(last.endedAt) || 0) - (ts(last.startedAt) || 0)) + ' · ' + agoSpan(last.endedAt) + '</span>'
+    : last ? '<span class="wave">' + IC[last.members && last.members.some(function(x){ return x.status === "failed" || SwarmUI.runStatus(x) === "blocked" }) ? "failed" : "ok"] + 'Last wave ' + fmtDur((ts(last.endedAt) || 0) - (ts(last.startedAt) || 0)) + ' · ' + agoSpan(last.endedAt) + '</span>'
     : '<span class="wave">No waves yet</span>';
   var working = (S.members || []).filter(function(m){ return m.status === "working" }).length;
+  var needy = (S.members || []).filter(function(m){ var st = SwarmUI.state(m); return st === "permission" || st === "needs-user" }).length;
   var tk = S.tokens || {};
   var goal = S.goal ? String(S.goal) : "";
   var longGoal = goal.length > 220;
@@ -500,23 +511,26 @@ function renderMission(cols){
       (longGoal ? '<button class="linkbtn" type="button" data-act="goal">' + (ui.goalOpen ? "Show less" : "Show full goal") + '</button>' : "") +
     '</div>' + waveChip + '</div>' +
     '<div class="progress" aria-label="Wave progress"><div class="bar" role="img" aria-label="' + counts.ok + ' done, ' + counts.working + ' working, ' + counts.queued + ' queued, ' + counts.failed + ' failed">' + bar + '</div>' +
-    '<div class="legend">' + segs.map(function(s){ return '<span><i class="dot" style="background:' + s[1] + (s[0] === "queued" ? ';opacity:.5' : '') + '"></i><b>' + counts[s[0]] + '</b> ' + s[2] + '</span>' }).join("") +
+    '<div class="legend">' + segs.filter(function(s){ return s[0] !== "blocked" || counts.blocked }).map(function(s){ return '<span><i class="dot" style="background:' + s[1] + (s[0] === "queued" ? ';opacity:.5' : '') + '"></i><b>' + counts[s[0]] + '</b> ' + s[2] + '</span>' }).join("") +
       (wave ? '<span>of <b>' + total + '</b> in this wave</span>' : last ? '<span>last wave</span>' : "") + '</div></div>' +
     '<div class="totals">' +
-      '<div class="total"><small>Members</small><b>' + (S.members || []).length + '</b><em>max ' + esc(S.concurrency || "–") + ' parallel</em></div>' +
-      '<div class="total"><small>Working</small><b>' + working + '</b></div>' +
+      '<div class="total"><small>' + ((S.members || []).length === 1 ? "Member" : "Members") + '</small><b>' + (S.members || []).length + '</b></div>' +
+      (needy ? '<div class="total" style="color:var(--s-attn)"><small style="color:var(--s-attn)">Needs you</small><b>⚠ ' + needy + '</b></div>' : '<div class="total"><small>Working</small><b>' + working + '</b></div>') +
       '<div class="total"><small>Messages</small><b>' + (Number(S.head) || 0) + '</b></div>' +
-      '<div class="total" title="' + fmtTok(tk.input) + ' in · ' + fmtTok(tk.output) + ' out"><small>Tokens</small><b>' + fmtTok((tk.input || 0) + (tk.output || 0)) + '</b><em>' + fmtTok(tk.input) + ' in · ' + fmtTok(tk.output) + ' out</em></div>' +
+      '<div class="total" title="' + fmtTok(tk.input) + ' in · ' + fmtTok(tk.output) + ' out"><small>Tokens</small><b>' + SwarmUI.tokens(tk) + '</b><em>' + fmtTok(tk.input) + ' in · ' + fmtTok(tk.output) + ' out</em></div>' +
     '</div>';
 }
 
 /* ---------- board ---------- */
 function card(m, col){
   var tok = (m.tokens && (m.tokens.input || 0) + (m.tokens.output || 0)) || 0;
-  var h = '<button class="card' + (m.ghost ? " ghost" : "") + '" type="button" data-member="' + esc(m.name) + '" style="--rc:' + rc(m.role) + '" aria-label="' + esc(m.name) + ', ' + esc(m.role) + ', ' + col + '">' +
-    '<div class="card-top"><span class="avatar" aria-hidden="true">' + initial(m.name) + '</span><span class="name" title="' + esc(m.name) + '">' + esc(m.name) + '</span><span class="role">' + esc(m.role || "member") + '</span></div>' +
+  var si = SwarmUI.info(m);
+  var h = '<button class="card' + (m.ghost ? " ghost" : "") + (si.tone === "warn" ? " is-attn" : "") + '" type="button" data-member="' + esc(m.name) + '" style="--rc:' + rc(m.role) + '" aria-label="' + esc(m.name) + ', ' + esc(m.role) + ', ' + col + '">' +
+    '<div class="card-top"><span class="avatar" aria-hidden="true">' + initial(m.name) + '</span><span class="name" title="' + esc(m.name) + '">' + esc(m.name) + '</span><span class="role">' + esc(m.role || "member") + '</span>' + (si.tone === "warn" || si.state === "waiting" ? '<span class="st-chip' + (si.state === "waiting" ? " info" : "") + '">' + esc(si.glyph + " " + si.label) + '</span>' : "") + (si.unread ? '<span class="unread" title="Unread board posts">✉ ' + si.unread + '</span>' : "") + '</div>' +
     (m.task ? '<p class="task">' + esc(m.task) + '</p>' : '<p class="task none">' + (col === "queued" ? "Waiting for a task" : "No task") + '</p>');
-  if (col === "working"){
+  if (si.tone === "warn" && si.detail){
+    h += '<div class="attn"><span aria-hidden="true">⚠</span><span>' + esc(si.detail) + '</span></div>';
+  } else if (col === "working"){
     var a = m.activity && m.activity.text ? m.activity.text : "working";
     h += '<div class="act"><i aria-hidden="true"></i><span title="' + esc(a) + '">' + esc(a) + '</span></div>';
   } else if (m.summary){
@@ -546,7 +560,7 @@ function renderBoard(cols){
   wrap.innerHTML = '<div class="cols" id="cols">' + COLS.map(function(c){
     var list = cols[c.k];
     return '<section class="col" aria-label="' + c.label + ', ' + list.length + '"><div class="col-head"><i class="sdot ' + c.dot + '" style="--c:' + c.c + '" aria-hidden="true"></i>' + c.label + '<span class="n">' + list.length + '</span></div><div class="col-body">' +
-      (list.length ? list.map(function(m){ return card(m, c.k) }).join("") : '<div class="col-empty">' + ({queued:"Nothing queued", working:"Nobody working", done:"No results yet", failed:"No failures"})[c.k] + '</div>') +
+      (list.length ? list.map(function(m){ return card(m, c.k) }).join("") : '<div class="col-empty">' + ({queued:"Nothing queued", working:"Nobody working", attn:"Nothing needs you", done:"No results yet", failed:"No failures"})[c.k] + '</div>') +
       '</div></section>';
   }).join("") + '</div><div class="coldots" aria-hidden="true">' + COLS.map(function(c, i){ return '<i class="' + (i === ui.colIdx ? "on" : "") + '"></i>' }).join("") + '</div>';
   var el = $("cols");
@@ -663,7 +677,7 @@ function renderHive(){
     var w = Math.min(6, 1.2 + Math.log2(1 + p.count) * 1.1);
     return '<path class="arc' + (p.active ? " on" : "") + '" data-a="' + esc(p.a) + '" data-b="' + esc(p.b) + '" d="M' + A.x.toFixed(1) + ' ' + A.y.toFixed(1) + 'Q' + cx.toFixed(1) + ' ' + cy.toFixed(1) + ' ' + B.x.toFixed(1) + ' ' + B.y.toFixed(1) + '" style="stroke-width:' + w.toFixed(1) + (col ? ';stroke:' + col : "") + '"><title>' + esc(p.a) + ' ↔ ' + esc(p.b) + ': ' + p.count + ' messages' + (p.active ? " (live)" : "") + '</title></path>';
   }).join("");
-  var working = {}; (S.members || []).forEach(function(m){ if (m.status === "working") working[m.name] = 1 });
+  var working = {}, warnN = {}; (S.members || []).forEach(function(m){ if (m.status === "working") working[m.name] = 1; if (SwarmUI.info(m).tone === "warn") warnN[m.name] = 1 });
   var nodes = names.map(function(n){
     var P = pos[n], isLead = n === "lead", col = isLead ? "var(--r-lead)" : rc(roleOf(n)), r = isLead ? 10 : 6.5;
     var lx = C + (R + (isLead ? 18 : 13)) * Math.cos(P.a), ly = C + (R + (isLead ? 18 : 13)) * Math.sin(P.a);
@@ -672,7 +686,8 @@ function renderHive(){
     var label = n.length > maxLen ? n.slice(0, maxLen - 1) + "…" : n;
     return '<g class="node" data-node="' + esc(n) + '" tabindex="0" role="button" aria-label="' + esc(n) + (isLead ? "" : ", open details") + '">' +
       (working[n] ? '<circle cx="' + P.x.toFixed(1) + '" cy="' + P.y.toFixed(1) + '" r="' + (r + 4) + '" fill="none" stroke="var(--s-working)" stroke-width="1.5" stroke-dasharray="3 2.5"/>' : "") +
-      '<circle cx="' + P.x.toFixed(1) + '" cy="' + P.y.toFixed(1) + '" r="' + r + '" fill="' + col + '" stroke="var(--surface)" stroke-width="2"/>' +
+      '<circle cx="' + P.x.toFixed(1) + '" cy="' + P.y.toFixed(1) + '" r="' + r + '" fill="' + col + '" stroke="' + (warnN[n] ? "var(--s-attn)" : "var(--surface)") + '" stroke-width="' + (warnN[n] ? 3 : 2) + '"/>' +
+      (warnN[n] ? '<text x="' + (P.x + r + 1).toFixed(1) + '" y="' + (P.y - r).toFixed(1) + '" style="fill:var(--s-attn);font-size:12px;font-weight:800">⚠</text>' : "") +
       '<circle cx="' + P.x.toFixed(1) + '" cy="' + P.y.toFixed(1) + '" r="18" fill="transparent"/>' +
       '<text x="' + lx.toFixed(1) + '" y="' + (ly + 3.5).toFixed(1) + '" text-anchor="' + anchor + '">' + esc(label) + '</text><title>' + esc(n) + '</title></g>';
   }).join("");

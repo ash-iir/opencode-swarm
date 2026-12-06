@@ -6,12 +6,15 @@
   "license": "MIT",
   "private": true,
   "exports": {
-    ".": "./index.ts"
+    ".": "./index.ts",
+    "./tui": "./tui.tsx",
+    "./rpc": "./rpc.ts"
   },
   "scripts": {
     "test": "node --test test/swarm.test.mjs",
     "typecheck": "tsc -p tsconfig.json",
-    "demo": "node test/demo.mjs"
+    "demo": "node test/demo.mjs",
+    "test:tui": "bun --conditions=browser --preload ./test/runtime-modules-preload.ts test/tui-render.ts"
   },
   "engines": {
     "node": ">=22.18"
@@ -24,7 +27,27 @@
     "@opencode/plugin": "^2.4.5"
   },
   "devDependencies": {
+    "@opencode/theme": "^2.4.5",
+    "@opentui/core": "^0.9.13",
+    "@opentui/solid": "^0.9.13",
     "@types/node": "^22.10.0",
+    "solid-js": "^1.9.17",
     "typescript": "^5.7.0"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "peerDependenciesMeta": {
+    "@opentui/core": {
+      "optional": true
+    },
+    "@opentui/solid": {
+      "optional": true
+    },
+    "solid-js": {
+      "optional": true
+    }
   }
 }

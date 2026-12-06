@@ -5,6 +5,7 @@ import { join, basename } from "node:path"
 import { randomUUID } from "node:crypto"
 import { createServer, type Server, type ServerResponse } from "node:http"
 import { spawnSync } from "node:child_process"
+import { SwarmRpc } from "./rpc.ts"
 
 /**
  * Swarm: a lead agent that cannot edit files or run commands. It builds its own
@@ -118,6 +119,17 @@ const READ_SHELL = [
   { action: "shell", resource: "lsblk *", effect: "allow" },
 ]
 
+/** Swarm coordination tools every member needs, whatever its permission mode. */
+const SWARM_TOOL_RULES = ["swarm_board", "swarm_post", "swarm_read", "swarm_wait", "swarm_ask", "swarm_status"].map((action) => ({
+  action,
+  resource: "*",
+  effect: "allow",
+}))
+
+/**
+ * "sandbox" mode: the strict per-role allowlists (everything else denied). Only used when the
+ * user opts in with memberPermission: "sandbox".
+ */
 function readBase(): any[] {
   return [
     { action: "*", resource: "*", effect: "deny" },
@@ -127,16 +139,11 @@ function readBase(): any[] {
     { action: "read", resource: "*.env", effect: "ask" },
     { action: "read", resource: "*.env.*", effect: "ask" },
     { action: "read", resource: "*.env.example", effect: "allow" },
-    { action: "swarm_board", resource: "*", effect: "allow" },
-    { action: "swarm_post", resource: "*", effect: "allow" },
-    { action: "swarm_read", resource: "*", effect: "allow" },
-    { action: "swarm_wait", resource: "*", effect: "allow" },
-    { action: "swarm_ask", resource: "*", effect: "allow" },
-    { action: "swarm_status", resource: "*", effect: "allow" },
+    ...SWARM_TOOL_RULES,
   ]
 }
 
-function rolePermissions(role: Role): any[] {
+function sandboxPermissions(role: Role): any[] {
   const base = readBase()
   if (role === "research") {
     return [
@@ -151,20 +158,59 @@ function rolePermissions(role: Role): any[] {
     return [...base, { action: "external_directory", resource: "*", effect: "allow" }, ...READ_SHELL]
   }
   if (role === "docs") {
-    return [
-      ...base,
-      { action: "edit", resource: "*", effect: "allow" },
-      { action: "write", resource: "*", effect: "allow" },
-    ]
+    return [...base, { action: "edit", resource: "*", effect: "allow" }]
   }
   return [
     ...base,
+    { action: "external_directory", resource: "*", effect: "allow" },
     { action: "edit", resource: "*", effect: "allow" },
-    { action: "write", resource: "*", effect: "allow" },
     { action: "shell", resource: "*", effect: "allow" },
     { action: "todowrite", resource: "*", effect: "allow" },
   ]
 }
+
+type PermissionRule = { action: string; resource: string; effect: "allow" | "deny" | "ask" }
+/** memberPermission option: "inherit" (default), "sandbox", a rule list, or rule lists per role ("all" + role names). */
+type MemberPermissionOption = "inherit" | "sandbox" | PermissionRule[] | Partial<Record<Role | "all", PermissionRule[]>>
+
+function validRules(value: any): PermissionRule[] {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter((rule) => rule && typeof rule.action === "string" && typeof rule.resource === "string" && ["allow", "deny", "ask"].includes(rule.effect))
+    .map((rule) => ({ action: rule.action, resource: rule.resource, effect: rule.effect }))
+}
+
+/**
+ * A member agent's own rules. OpenCode appends agent rules AFTER the user's global and project
+ * rules, so anything listed here overrides opencode.json. By default ("inherit") a member adds
+ * nothing but its swarm tools and, for read-only roles, an edit deny: shell, reads outside the
+ * project and everything else follow the user's own configuration, exactly like the build agent.
+ */
+function rolePermissions(role: Role, option: MemberPermissionOption = "inherit"): any[] {
+  if (option === "sandbox") return sandboxPermissions(role)
+  const guard: PermissionRule[] = role === "research" || role === "review" ? [{ action: "edit", resource: "*", effect: "deny" }] : []
+  const extra = Array.isArray(option)
+    ? validRules(option)
+    : option && typeof option === "object"
+      ? [...validRules((option as any).all), ...validRules((option as any)[role])]
+      : []
+  return [...SWARM_TOOL_RULES, ...guard, ...extra]
+}
+
+/** Text that says a tool was refused by OpenCode's permission system (not by the OS). */
+const PERMISSION_DENIAL_RE =
+  /permission[- ]?(?:denied|rejected|refused)|(?:denied|rejected|blocked) by (?:the |a )?(?:permission|user|policy)|(?:is|are|was|were) (?:permission-)?denied\b|rejected (?:the |this )?permission|not allowed by (?:the |a )?(?:permission|rule|policy)|permission (?:rule|policy) (?:denies|denied)/i
+
+function permissionText(permission: { action: string; resources: string[] }): string {
+  const resource = permission.resources.filter((r) => r && r !== "*").join(", ")
+  return `${permission.action}${resource ? ` ${oneLine(resource, 60)}` : ""}`
+}
+
+/**
+ * One display state per member, shared by the TUI, the dashboards and swarm_status:
+ * working | waiting | stuck | permission | needs-user | blocked | failed | unverified | done | idle.
+ */
+type DisplayState = "working" | "waiting" | "stuck" | "permission" | "needs-user" | "blocked" | "failed" | "unverified" | "done" | "idle"
 
 const LEAD_SYSTEM = `You are Swarm, a lead orchestrator who builds and runs your own team. You never do implementation work yourself, and you do not stop until the user's goal is done and verified.
 
@@ -177,7 +223,7 @@ Your loop. Repeat it until the goal is verified done:
 1. PLAN: scope briefly with read/grep/glob. Split the goal into independent workstreams, each with one owner and a concrete acceptance check (a test passes, a file contains X, a command succeeds). For multi-step goals, track the workstreams with todowrite.
 2. DISPATCH: start every independent workstream in ONE swarm_run so they run in parallel. Tell each member what the others own, so they coordinate on the board instead of duplicating work.
 3. VERIFY: read the wave summary. Every member ends with RESULT: DONE, BLOCKED or FAILED. Anything listed under OPEN is not done. Do not take DONE on faith for code changes: have a test or review member run the tests, build or typecheck and inspect the diff.
-4. RE-DISPATCH: for each open item, wake the same member with a precise fix (swarm_send to it, or swarm_run with its name) or give it to a better suited member. Unblock BLOCKED members with exactly what they asked for.
+4. RE-DISPATCH: for each open item, wake the same member with a precise fix (swarm_send to it, or swarm_run with its name) or give it to a better suited member. Unblock BLOCKED members with exactly what they asked for. An item marked NEEDS THE USER (a permission the member was refused) cannot be fixed by retrying: stop and tell the user which permission to grant, then continue that member.
 5. FINISH only when every workstream is DONE and verification passed. If something truly cannot be done, say exactly what, why, and what you tried. Never end with open items silently and never claim success you did not verify.
 
 Your team works like a hive:
@@ -308,7 +354,7 @@ r.innerHTML='<style>:host{all:initial}*{box-sizing:border-box;font:500 14px/1.35
 '.sheet.on{transform:translate(-50%,0)}@media (prefers-color-scheme:dark){.sheet{background:#1d1d22;color:#ececf1}.opt{border-color:#33333b}.opt small{color:#a0a0ab}}'+
 '@media (prefers-reduced-motion:reduce){.sheet{transition:none}}h2{margin:0 0 10px;font-size:16px;font-weight:650}'+
 '.opt{display:flex;flex-direction:column;gap:2px;width:100%;min-height:52px;text-align:left;padding:10px 12px;margin:0 0 8px;border:1px solid #e2e2e8;border-radius:12px;background:transparent;color:inherit;cursor:pointer;text-decoration:none}'+
-'.opt b{font-weight:650}.opt small{font-size:12.5px;color:#5c5c66}.opt.cur{border:2px solid #4f7cff}.opt:focus-visible{outline:2px solid #4f7cff}</style>'+
+'.opt b{font-weight:650}.opt small{font-size:12.5px;color:#5c5c66}.opt.cur{border:2px solid #4f7cff}.opt:focus-visible{outline:2px solid #4f7cff}@media (max-width:600px){.tab{width:16px;height:44px;opacity:.38;border-radius:0 8px 8px 0}.tab svg{width:10px;height:10px}}</style>'+
 '<button class="tab" aria-label="Switch dashboard design" title="Switch design"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></button>'+
 '<div class="veil"></div><div class="sheet" role="dialog" aria-label="Dashboard design"><h2>Dashboard design</h2></div>';
 const sheet=r.querySelector(".sheet"),veil=r.querySelector(".veil");
@@ -320,12 +366,38 @@ r.addEventListener("keydown",e=>{if(e.key==="Escape"){e.stopPropagation();open(f
 const add=()=>document.body.appendChild(host);document.body?add():addEventListener("DOMContentLoaded",add)})()</script>`
 }
 
+/**
+ * Shared member-state vocabulary for every dashboard design, injected into each page's <head>:
+ * one display state per member (working, waiting, stuck, permission, needs-user, blocked,
+ * failed, unverified, done, idle) with the same label, glyph and tone everywhere, plus the
+ * header helpers (plurals, "—" for unknown token counts, run counts where BLOCKED ≠ failed).
+ */
+const STATE_SCRIPT = `<script>window.SwarmUI=(function(){
+var L={working:["working","work","◉"],waiting:["waiting","info","◷"],stuck:["stuck","warn","⚠"],permission:["needs permission","warn","⚠"],"needs-user":["needs you","warn","⚠"],blocked:["blocked","warn","◐"],failed:["failed","fail","✕"],unverified:["no result","muted","?"],done:["done","ok","✓"],idle:["idle","muted","·"],queued:["queued","muted","○"],retrying:["retrying","work","↻"]};
+function state(m){if(!m)return"idle";if(m.state&&L[m.state])return m.state;if(m.status==="working")return m.permission?"permission":m.waiting?"waiting":m.stuck?"stuck":"working";if(m.needs)return"needs-user";if(m.outcome==="blocked")return"blocked";if(m.status==="failed"||m.outcome==="failed"||m.outcome==="error")return"failed";if(m.outcome==="unmarked")return"unverified";if(m.outcome==="done")return"done";return"idle"}
+function info(m){var s=state(m),d=L[s]||L.idle,detail="";
+if(s==="permission")detail="needs permission: "+((m.permission&&(m.permission.text||m.permission.action))||"?");
+else if(s==="needs-user")detail="needs you: "+(m.needs||"");
+else if(s==="stuck")detail="stuck · "+((m.activity&&m.activity.text)||"no progress");
+else if(s==="waiting")detail="waiting"+(m.waitingFor?" for "+m.waitingFor:" on the board");
+else if(s==="blocked")detail="blocked: "+(m.result||m.summary||"");
+else if(s==="failed")detail="failed: "+(m.result||m.summary||"");
+return{state:s,label:d[0],tone:d[1],glyph:d[2],detail:detail,attention:d[1]==="warn"||d[1]==="fail",unread:+(m&&m.unread)||0}}
+function plural(n,w,ws){n=+n||0;return n+" "+(n===1?w:(ws||w+"s"))}
+function compact(n){n=+n||0;return n>=1e6?(n/1e6).toFixed(n>=1e7?0:1)+"M":n>=1e3?(n/1e3).toFixed(n>=1e4?0:1)+"k":String(n)}
+function tokens(t){var n=t?(+t.input||0)+(+t.output||0):0;return n?compact(n):"—"}
+function runStatus(m){return m&&(m.status==="blocked"||m.outcome==="blocked")?"blocked":m?m.status:"queued"}
+return{state:state,info:info,plural:plural,tokens:tokens,compact:compact,runStatus:runStatus,LABELS:L}})();</script>`
+
 function renderDesign(id: string): string {
   const page = UI_PAGES.get(id) ?? UI_PAGES.get(DEFAULT_DESIGN)
   if (!page) return "<!doctype html><title>Swarm</title><p>The ui/ folder is missing next to index.ts.</p>"
   const script = switcherScript(UI_PAGES.has(id) ? id : DEFAULT_DESIGN)
   const at = page.lastIndexOf("</body>")
-  return at === -1 ? page + script : page.slice(0, at) + script + page.slice(at)
+  let html = at === -1 ? page + script : page.slice(0, at) + script + page.slice(at)
+  const head = html.indexOf("<head>")
+  html = head === -1 ? STATE_SCRIPT + html : html.slice(0, head + 6) + STATE_SCRIPT + html.slice(head + 6)
+  return html
 }
 
 function designsPage(current: string): string {
@@ -435,9 +507,15 @@ type Member = {
   slot?: { held: boolean }
   parked?: { done(row?: BoardRow): void }
   wakers?: string[]
+  /** A permission prompt this member is waiting on (asked in its session, not answered yet). */
+  permission?: { id: string; action: string; resources: string[]; since: string }
+  /** The last permission refusal seen in this turn (a deny rule or a rejected prompt). */
+  denied?: string
+  /** Persisted: why the last turn needs the user (e.g. a permission it was refused). */
+  needs?: string
 }
 
-const TRANSIENT_KEYS = ["activity", "waiting", "waitingSince", "waitingFor", "lastProgressAt", "wave", "slot", "parked", "wakers"] as const
+const TRANSIENT_KEYS = ["activity", "waiting", "waitingSince", "waitingFor", "lastProgressAt", "wave", "slot", "parked", "wakers", "permission", "denied"] as const
 
 type RosterFile = {
   title: string
@@ -455,7 +533,7 @@ type RunSummary = {
   members: Array<{
     name: string
     role: Role
-    status: "queued" | "working" | "ok" | "failed"
+    status: "queued" | "working" | "ok" | "blocked" | "failed"
     ms?: number
     outcome?: Outcome
     retries?: number
@@ -466,7 +544,7 @@ type MemberResult = {
   member: string
   role: Role
   kind: TurnKind
-  status: "ok" | "failed"
+  status: "ok" | "blocked" | "failed"
   outcome: Outcome
   summary: string
   report: string
@@ -476,6 +554,8 @@ type MemberResult = {
   output: number
   wakers?: string[]
   delivered?: "in-turn"
+  /** Set when the turn cannot continue without the user (e.g. a refused permission). */
+  needs?: string
 }
 
 type Track = {
@@ -487,6 +567,7 @@ type Track = {
   endedAt?: number
   summary?: string
   retries: number
+  needs?: string
 }
 
 /** One lead action (swarm_run / swarm_send) and every turn it causes, peer wakes included. */
@@ -515,6 +596,7 @@ type Swarm = {
   members: Map<string, Member>
   buildState(): Promise<any>
   ensureUi(): Promise<number>
+  uiPortNow(): number | undefined
   closeUi(): Promise<void>
   runTasks(goal: string, tasks: any[], parentID: string, hooks?: ToolHooksIn): Promise<{ content: string; metadata: any }>
   send(to: string, text: string, wake: boolean, parentID: string, hooks?: ToolHooksIn): Promise<{ content: string; metadata: any }>
@@ -590,7 +672,7 @@ function clip(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, Math.max(0, max - 1))}…` : value
 }
 
-const GLYPH: Record<TrackState | "stuck", string> = {
+const GLYPH: Record<TrackState | "stuck" | "permission", string> = {
   queued: "○",
   working: "◉",
   waiting: "◷",
@@ -600,6 +682,7 @@ const GLYPH: Record<TrackState | "stuck", string> = {
   failed: "✕",
   unmarked: "?",
   stuck: "⚠",
+  permission: "⚠",
 }
 
 const OUTCOME_LABEL: Record<Outcome, string> = {
@@ -663,6 +746,13 @@ export default Plugin.define({
     const reportChars = Math.floor(num(options.reportChars, 1500, 200))
     const outputChars = Math.floor(num(options.outputChars, 9000, 1000))
     const notify = options.notify === true
+    /** Member agent permissions: "inherit" (default, follow opencode.json), "sandbox", or explicit rules. */
+    const memberPermission: MemberPermissionOption =
+      options.memberPermission === "sandbox" || Array.isArray(options.memberPermission) || (options.memberPermission && typeof options.memberPermission === "object")
+        ? options.memberPermission
+        : "inherit"
+    /** Start the local state server (127.0.0.1, port in .swarm/<session>/ui.port) on the first wave. */
+    const localServer = options.localServer !== false
 
     const root = ctx.location.directory
     const swarmRoot = join(root, ".swarm")
@@ -671,6 +761,9 @@ export default Plugin.define({
     const creating = new Map<string, Promise<Swarm>>()
     const agentOwner = new Map<string, { swarm: Swarm; name: string }>()
     const sessionOwner = new Map<string, Swarm>()
+
+    /** Pushes "rpc.swarm.changed" to TUI clients; set once the RPC is registered. */
+    let announce: (key: string, version: number) => void = () => {}
 
     const safeKey = (id: string) => String(id || "default").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 96) || "default"
 
@@ -707,6 +800,7 @@ export default Plugin.define({
         if (notifyTimer) return
         notifyTimer = setTimeout(() => {
           notifyTimer = undefined
+          announce(key, version)
           for (const listener of listeners) {
             try {
               listener()
@@ -764,6 +858,7 @@ export default Plugin.define({
               outcome,
               summary: str(value.summary),
               retries: Number(value.retries) || 0,
+              needs: str(value.needs),
             })
           }
         } catch {}
@@ -781,7 +876,7 @@ export default Plugin.define({
                 members: (Array.isArray(manifest.results) ? manifest.results : []).map((r: any) => ({
                   name: String(r.member),
                   role: r.role,
-                  status: r.status === "ok" ? "ok" : "failed",
+                  status: r.status === "ok" ? "ok" : r.status === "blocked" || r.outcome === "blocked" ? "blocked" : "failed",
                   ms: Number(r.ms) || undefined,
                   outcome: r.outcome,
                   retries: Number(r.retries) || 0,
@@ -888,14 +983,39 @@ export default Plugin.define({
       }
 
       function isStuck(member: Member, now = Date.now()): boolean {
-        if (member.status !== "working" || member.waiting) return false
+        if (member.status !== "working" || member.waiting || member.permission) return false
         const last = member.lastProgressAt ?? (member.startedAt ? new Date(member.startedAt).getTime() : now)
         return now - last > stuckMs
+      }
+
+      function displayState(member: Member, now = Date.now()): DisplayState {
+        if (member.status === "working") {
+          if (member.permission) return "permission"
+          if (member.waiting) return "waiting"
+          if (isStuck(member, now)) return "stuck"
+          return "working"
+        }
+        if (member.needs) return "needs-user"
+        if (member.outcome === "blocked") return "blocked"
+        if (member.status === "failed" || member.outcome === "failed" || member.outcome === "error") return "failed"
+        if (member.outcome === "unmarked") return "unverified"
+        if (member.outcome === "done") return "done"
+        return "idle"
       }
 
       function attentionList(now = Date.now()) {
         const items: Array<{ id: string; kind: string; member: string; text: string; since: string | null }> = []
         for (const member of members.values()) {
+          if (member.permission) {
+            items.push({
+              id: `permission:${member.name}:${member.permission.id}`,
+              kind: "permission",
+              member: member.name,
+              text: `needs permission: ${permissionText(member.permission)}`,
+              since: member.permission.since,
+            })
+            continue
+          }
           if (isStuck(member, now)) {
             const last = member.lastProgressAt ?? new Date(member.startedAt ?? now).getTime()
             items.push({
@@ -908,7 +1028,9 @@ export default Plugin.define({
             continue
           }
           if (member.status === "working") continue
-          if (member.outcome === "error" || member.outcome === "failed" || member.status === "failed") {
+          if (member.needs) {
+            items.push({ id: `needs-user:${member.name}`, kind: "needs-user", member: member.name, text: member.needs, since: member.finishedAt ?? null })
+          } else if (member.outcome === "error" || member.outcome === "failed" || member.status === "failed") {
             const text = member.summary ?? oneLine(member.lastReport ?? "failed", 160)
             const quota = /quota|rate.?limit|\b429\b|RESOURCE_EXHAUSTED|insufficient.?credit/i.test(text)
             items.push({ id: `${quota ? "quota" : "error"}:${member.name}`, kind: quota ? "quota" : "error", member: member.name, text, since: member.finishedAt ?? null })
@@ -928,6 +1050,9 @@ export default Plugin.define({
       }
 
       let stateCache: { version: number; at: number; value: any } | undefined
+      /** Waves in flight (for the TUI strip) and the last finished one. */
+      const activeWaves = new Set<Wave>()
+      let lastWave: Record<string, any> | undefined
 
       async function buildState() {
         const now = Date.now()
@@ -1013,7 +1138,19 @@ export default Plugin.define({
               result: member.summary ?? null,
               retries: member.retries ?? 0,
               stuck: isStuck(member, now),
+              // Display state + what the user must do (additive).
+              state: displayState(member, now),
+              sessionID: member.sessionID ?? null,
+              permission: member.permission ? { ...member.permission, text: permissionText(member.permission) } : null,
+              needs: member.needs ?? null,
             })),
+          stats: {
+            members: members.size,
+            working: [...members.values()].filter((m) => m.status === "working").length,
+            tokensKnown: tokensIn + tokensOut > 0,
+          },
+          waves: [...activeWaves].map((wave) => waveSnapshot(wave)),
+          lastWave: lastWave ?? null,
           board: rows.slice(-150).map((row) => ({
             seq: row.seq,
             agent: row.agent,
@@ -1220,7 +1357,7 @@ export default Plugin.define({
             agent.mode = "subagent"
             agent.hidden = true
             agent.system = memberSystem(member.role)
-            agent.permissions = rolePermissions(member.role)
+            agent.permissions = rolePermissions(member.role, memberPermission)
             const model = member.model ? parseModel(member.model) : undefined
             if (model) agent.model = model as any
           })
@@ -1339,6 +1476,8 @@ export default Plugin.define({
         let trailing: any
         let ticker: any
         const progress = typeof hooks?.progress === "function" ? hooks.progress : undefined
+        // The TUI part and the dashboards read live state from the local server: start it lazily.
+        if (localServer) void ensureUi().catch(() => {})
         const wave: Wave & { finish(): Promise<void> } = {
           id: `${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`,
           kind,
@@ -1362,6 +1501,9 @@ export default Plugin.define({
           },
           async finish() {
             wave.closed = true
+            activeWaves.delete(wave)
+            const counts = waveCounts(wave)
+            lastWave = { ...waveSnapshot(wave), endedAt: new Date().toISOString(), total: counts.total, done: counts.done, open: counts.open }
             clearInterval(ticker)
             clearTimeout(trailing)
             trailing = undefined
@@ -1378,6 +1520,7 @@ export default Plugin.define({
             void Promise.resolve(progress(waveMetadata(wave))).catch(() => {})
           } catch {}
         }
+        activeWaves.add(wave)
         if (progress) {
           // Keeps durations and stuck flags moving in the TUI while nothing else changes.
           ticker = setInterval(emit, 1000)
@@ -1417,9 +1560,10 @@ export default Plugin.define({
         return track
       }
 
-      function liveState(track: Track): TrackState | "stuck" {
+      function liveState(track: Track): TrackState | "stuck" | "permission" {
         const member = members.get(track.name)
         if (track.state === "working" || track.state === "retrying") {
+          if (member?.permission) return "permission"
           if (member?.waiting) return "waiting"
           if (member && isStuck(member)) return "stuck"
         }
@@ -1437,9 +1581,11 @@ export default Plugin.define({
           let detail = ""
           if (state === "queued") detail = "queued"
           else if (state === "waiting") detail = `waiting${member?.waitingFor ? ` for ${member.waitingFor}` : " on the board"}`
+          else if (state === "permission") detail = `needs permission: ${member?.permission ? permissionText(member.permission) : "?"} — answer it in ${track.name}'s session`
           else if (state === "stuck") detail = `stuck · ${oneLine(member?.activity?.text ?? "no activity", 40)}`
           else if (state === "working" || state === "retrying")
             detail = `${state === "retrying" ? `retry ${track.retries} · ` : ""}${oneLine(member?.activity?.text ?? "working", 48)}`
+          else if (track.needs) detail = `NEEDS YOU · ${oneLine(track.needs, 64)}`
           else detail = `${OUTCOME_LABEL[state === "done" ? "done" : state === "blocked" ? "blocked" : state === "unmarked" ? "unmarked" : "failed"]} · ${oneLine(track.summary ?? "", 56)}`
           const tag = track.kind === "wake" ? " ↩" : ""
           return `${GLYPH[state]} ${clip(track.name, width).padEnd(width)} ${track.role.padEnd(8)} ${fmtDur(ms).padStart(6)}  ${detail}${tag}`
@@ -1449,16 +1595,19 @@ export default Plugin.define({
       function waveCounts(wave: Wave) {
         const tracks = [...wave.track.values()]
         const done = tracks.filter((t) => t.state === "done").length
-        const open = tracks.filter((t) => t.state === "blocked" || t.state === "failed" || t.state === "unmarked").length
+        const blocked = tracks.filter((t) => t.state === "blocked").length
+        const failed = tracks.filter((t) => t.state === "failed").length
+        const open = blocked + failed + tracks.filter((t) => t.state === "unmarked").length
         const running = tracks.length - done - open
-        return { total: tracks.length, done, open, running }
+        const needs = tracks.filter((t) => t.needs || liveState(t) === "permission").length
+        return { total: tracks.length, done, open, running, blocked, failed, needs }
       }
 
       function waveMetadata(wave: Wave) {
         const counts = waveCounts(wave)
         const elapsed = fmtDur(Date.now() - wave.startedAt)
         const stuck = [...wave.track.values()].filter((t) => liveState(t) === "stuck").length
-        const title = `⬢ swarm · ${counts.done}/${counts.total} done${counts.open ? ` · ${counts.open} open` : ""}${
+        const title = `⬢ swarm · ${counts.done}/${counts.total} done${counts.needs ? ` · ${counts.needs} need${counts.needs === 1 ? "s" : ""} you` : ""}${counts.open ? ` · ${counts.open} open` : ""}${
           stuck ? ` · ${stuck} stuck` : ""
         }${counts.running && !wave.closed ? ` · ${counts.running} running` : ""} · ${elapsed}`
         const lines = trackLines(wave)
@@ -1470,6 +1619,9 @@ export default Plugin.define({
           done: counts.done,
           open: counts.open,
           running: wave.closed ? 0 : counts.running,
+          blocked: counts.blocked,
+          failed: counts.failed,
+          needs: counts.needs,
           members: [...wave.track.values()].map((track) => ({
             name: track.name,
             role: track.role,
@@ -1479,8 +1631,17 @@ export default Plugin.define({
             retries: track.retries,
             summary: track.summary ?? null,
             activity: members.get(track.name)?.activity?.text ?? null,
+            needs: track.needs ?? null,
+            permission: members.get(track.name)?.permission ? permissionText(members.get(track.name)!.permission!) : null,
+            startedAt: track.startedAt ?? null,
           })),
         }
+      }
+
+      /** Wave state for /api/state and the RPC: progress metadata plus identity and timing. */
+      function waveSnapshot(wave: Wave) {
+        const meta = waveMetadata(wave)
+        return { ...meta, id: wave.id, kind: wave.kind, goal: oneLine(wave.goal, 240), startedAt: new Date(wave.startedAt).toISOString(), closed: wave.closed, aborted: wave.aborted }
       }
 
       // --- turns -------------------------------------------------------------
@@ -1563,6 +1724,20 @@ export default Plugin.define({
         return `failed: ${oneLine(summary, 200)}`
       }
 
+      /**
+       * Why a turn that did not end DONE needs the user rather than another attempt: a permission
+       * prompt the user rejected, a tool refused by a deny rule, or the member saying so itself.
+       */
+      function denialOf(member: Member, outcome: Outcome, summary: string, report: string): string | undefined {
+        if (outcome === "done") return undefined
+        if (member.denied) return `permission refused — ${member.denied}`
+        const tail = report.slice(-1500)
+        if (PERMISSION_DENIAL_RE.test(summary) || (outcome === "blocked" && PERMISSION_DENIAL_RE.test(tail))) {
+          return `permission refused — ${oneLine(summary || tail, 200)}`
+        }
+        return undefined
+      }
+
       type TurnSpec = { wave: Wave; kind: TurnKind; label: string; prompt: string | (() => string); onStart?: () => void }
 
       function runMember(member: Member, spec: TurnSpec): Promise<MemberResult> {
@@ -1588,12 +1763,17 @@ export default Plugin.define({
           let report = ""
           let input = 0
           let output = 0
+          let needs: string | undefined
           try {
             spec.onStart?.()
             track.state = "working"
             track.startedAt = started
             track.endedAt = undefined
             track.summary = undefined
+            track.needs = undefined
+            member.needs = undefined
+            member.denied = undefined
+            member.permission = undefined
             member.status = "working"
             member.task = spec.label
             member.startedAt = new Date(started).toISOString()
@@ -1623,6 +1803,13 @@ export default Plugin.define({
                 summary = failure
                 report = `FAILED: ${failure}`
               }
+              if (outcome !== "done") needs = denialOf(member, outcome, summary, report)
+              // A refused permission will be refused again: retrying is pointless, the user has to act.
+              if (needs) {
+                if (outcome !== "blocked") summary = summary || needs
+                outcome = "blocked"
+                break
+              }
               if (outcome === "done" || retries >= maxRetries || wave.aborted || !members.has(member.name)) break
               retries += 1
               track.state = "retrying"
@@ -1638,6 +1825,9 @@ export default Plugin.define({
             member.runs += 1
             member.status = outcome === "error" || outcome === "failed" ? "failed" : "idle"
             member.outcome = outcome
+            member.needs = needs
+            member.permission = undefined
+            member.denied = undefined
             member.summary = oneLine(summary, 300)
             member.retries = retries
             member.lastReport = report.slice(0, MAX_REPORT)
@@ -1650,6 +1840,7 @@ export default Plugin.define({
             const wakers = kind === "wake" ? (member.wakers ?? []) : []
             member.wakers = undefined
             track.state = trackStateOf(outcome)
+            track.needs = needs
             track.endedAt = Date.now()
             track.summary = summary
             track.retries = retries
@@ -1660,7 +1851,7 @@ export default Plugin.define({
               member: member.name,
               role: member.role,
               kind,
-              status: outcome === "done" || outcome === "unmarked" ? "ok" : "failed",
+              status: outcome === "done" || outcome === "unmarked" ? "ok" : outcome === "blocked" ? "blocked" : "failed",
               outcome,
               summary,
               report,
@@ -1669,6 +1860,7 @@ export default Plugin.define({
               input,
               output,
               wakers,
+              needs,
             }
           } finally {
             if (slot.held) {
@@ -1971,12 +2163,15 @@ export default Plugin.define({
         open: Array<{ member: string; outcome: Outcome; summary: string }>
       } {
         const ok = results.filter((r) => r.status === "ok").length
+        const blockedCount = results.filter((r) => r.status === "blocked").length
+        const failedCount = results.length - ok - blockedCount
+        const doneCount = results.filter((r) => r.outcome === "done").length
         // A peer wake (answering a teammate) never finishes a member's own task, so the two are
         // judged separately: every task turn that is not DONE, plus each member's LAST peer turn
         // when that one is not DONE.
-        const dedup: Array<{ member: string; outcome: Outcome; summary: string }> = results
+        const dedup: Array<{ member: string; outcome: Outcome; summary: string; needs?: string }> = results
           .filter((r) => r.outcome !== "done")
-          .map((r) => ({ member: r.member, outcome: r.outcome, summary: r.summary }))
+          .map((r) => ({ member: r.member, outcome: r.outcome, summary: r.summary, needs: r.needs }))
         const lastPeer = new Map<string, MemberResult>()
         for (const peer of wave.peer) lastPeer.set(peer.member, peer)
         for (const peer of lastPeer.values()) {
@@ -1991,7 +2186,8 @@ export default Plugin.define({
           }`
 
         const lines: string[] = [
-          `⬢ SWARM ${wave.kind === "run" ? "wave" : "message"} ${wave.id} — ${results.length} member(s), ${ok} ok, ${results.length - ok} failed · ${dedup.length} open · ${fmtDur(Date.now() - wave.startedAt)}`,
+          `⬢ swarm ${wave.kind === "run" ? "wave" : "message"} · ${doneCount}/${results.length} done${dedup.length ? "" : " ✓"} · ${fmtDur(Date.now() - wave.startedAt)}`,
+          `${results.length} member(s), ${ok} ok, ${blockedCount ? `${blockedCount} blocked, ` : ""}${failedCount} failed · ${dedup.length} open · wave ${wave.id}`,
           `goal: ${oneLine(wave.goal, 200)}`,
         ]
         if (reportsDir) lines.push(`reports: ${reportsDir}/`)
@@ -2007,6 +2203,12 @@ export default Plugin.define({
         if (dedup.length) {
           lines.push(`OPEN — ${dedup.length} item(s); the goal is NOT finished:`)
           for (const item of dedup) {
+            if (item.needs) {
+              lines.push(
+                `  ⚠ ${item.member} NEEDS THE USER: ${oneLine(item.needs, 160)} → tell the user exactly which permission to grant (approve it in ${item.member}'s session, or allow it in opencode.json / the swarm memberPermission option), then swarm_send ${item.member} to continue. Do not re-dispatch it unchanged.`,
+              )
+              continue
+            }
             const hint =
               item.outcome === "blocked"
                 ? "unblock it with what it needs (swarm_send) or reassign"
@@ -2337,6 +2539,7 @@ export default Plugin.define({
         members,
         buildState,
         ensureUi,
+        uiPortNow: () => uiPort,
         closeUi,
         runTasks,
         send,
@@ -2437,6 +2640,44 @@ export default Plugin.define({
     } catch {}
 
 
+    // RPC for the TUI part: state on demand plus a "changed" push. Older hosts without plugin
+    // RPC skip this; the TUI then falls back to the local state server (.swarm/<id>/ui.port).
+    let rpcRegistration: { dispose(): Promise<void> } | undefined
+    try {
+      const rpc: any = (ctx as any).rpc
+      if (rpc && typeof rpc.register === "function") {
+        const registration = await rpc.register(SwarmRpc, {
+          state: async (input: any) => {
+            const sessionID = String(input?.sessionID ?? "")
+            const swarm = swarms.get(safeKey(sessionID)) ?? sessionOwner.get(sessionID)
+            if (!swarm) return { found: false }
+            const state = await swarm.buildState()
+            return { ...state, found: true, port: swarm.uiPortNow() ?? null, lead: swarm.key }
+          },
+        })
+        rpcRegistration = registration
+        const lastSent = new Map<string, number>()
+        const queued = new Map<string, any>()
+        announce = (key, version) => {
+          // At most ~4 pushes per second per swarm; the last change always goes out.
+          const send = () => {
+            queued.delete(key)
+            lastSent.set(key, Date.now())
+            void Promise.resolve(registration.events.emit("changed", { session: key, version })).catch(() => {})
+          }
+          const wait = 250 - (Date.now() - (lastSent.get(key) ?? 0))
+          if (wait <= 0) return send()
+          if (!queued.has(key)) {
+            const timer = setTimeout(send, wait)
+            timer.unref?.()
+            queued.set(key, timer)
+          }
+        }
+      }
+    } catch {
+      // No RPC on this host.
+    }
+
     // Live activity: watch member sessions for tool and shell calls so the TUI progress
     // lines and the dashboard show what each member is doing, and stuck detection works.
     const events = new AbortController()
@@ -2450,6 +2691,10 @@ export default Plugin.define({
             "session.reasoning.started",
             "session.step.started",
             "session.tool.success",
+            "session.tool.failed",
+            "session.usage.updated",
+            "permission.asked",
+            "permission.replied",
           ] as any,
           signal: events.signal,
         })
@@ -2459,8 +2704,51 @@ export default Plugin.define({
           const swarm = sessionOwner.get(sessionID)
           if (!swarm) continue
           const member = swarm.memberBySession(sessionID)
-          if (!member || member.status !== "working") continue
+          if (!member) continue
+          const changed = () => (member.wave ? member.wave.changed() : swarm.touch())
+          if (event.type === "session.usage.updated") {
+            // Live token counts while a member works (usage is cumulative per session).
+            const tokens = event.data?.tokens
+            if (tokens) {
+              member.tokensIn = Math.max(member.tokensIn ?? 0, (Number(tokens.input) || 0) + (Number(tokens.cache?.read) || 0))
+              member.tokensOut = Math.max(member.tokensOut ?? 0, (Number(tokens.output) || 0) + (Number(tokens.reasoning) || 0))
+              changed()
+            }
+            continue
+          }
+          if (member.status !== "working") continue
           member.lastProgressAt = Date.now()
+          if (event.type === "permission.asked") {
+            const data = event.data ?? {}
+            member.permission = {
+              id: String(data.id ?? ""),
+              action: String(data.action ?? "?"),
+              resources: Array.isArray(data.resources) ? data.resources.map(String) : [],
+              since: new Date().toISOString(),
+            }
+            member.activity = { text: `needs permission: ${permissionText(member.permission)}`, time: member.permission.since }
+            changed()
+            continue
+          }
+          if (event.type === "permission.replied") {
+            const pending = member.permission
+            if (pending && (!event.data?.requestID || event.data.requestID === pending.id)) {
+              member.permission = undefined
+              if (event.data?.reply === "reject") member.denied = `${permissionText(pending)} (rejected by the user)`
+              member.activity = { text: event.data?.reply === "reject" ? `permission rejected: ${pending.action}` : `permission granted: ${pending.action}`, time: new Date().toISOString() }
+              changed()
+            }
+            continue
+          }
+          if (event.type === "session.tool.failed") {
+            const message = String(event.data?.error?.message ?? event.data?.error?.type ?? "")
+            if (PERMISSION_DENIAL_RE.test(message) || /permission/i.test(String(event.data?.error?.type ?? ""))) {
+              member.denied = oneLine(message, 160)
+              member.activity = { text: `refused: ${oneLine(message, 60)}`, time: new Date().toISOString() }
+              changed()
+            }
+            continue
+          }
           let text = ""
           if (event.type === "session.tool.input.started") text = `tool · ${String(event.data.name ?? "tool")}`
           else if (event.type === "session.shell.started") text = `$ ${oneLine(String(event.data?.shell?.command ?? ""), 120)}`
@@ -2468,8 +2756,7 @@ export default Plugin.define({
           else if (event.type === "session.reasoning.started") text = "thinking"
           if (!text) continue
           member.activity = { text, time: new Date().toISOString() }
-          if (member.wave) member.wave.changed()
-          else swarm.touch()
+          changed()
         }
       } catch {
         // Event stream unavailable or closed: no live activity, stuck detection uses turn start.
@@ -2810,6 +3097,8 @@ export default Plugin.define({
 
     return async () => {
       events.abort()
+      announce = () => {}
+      await rpcRegistration?.dispose().catch(() => {})
       for (const swarm of swarms.values()) await swarm.closeUi().catch(() => {})
     }
   },

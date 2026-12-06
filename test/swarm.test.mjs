@@ -701,3 +701,241 @@ test("swarm_send reaches a member parked in swarm_wait in its current turn", asy
   assert.equal(env.log.prompts.length, 1, "no second turn for a delivered message")
   await env.cleanup()
 })
+
+// ---------------------------------------------------------------------------
+// Permissions, needs-user, RPC and the lazily started state server
+// ---------------------------------------------------------------------------
+
+const memberAgent = (agents, name) => [...agents.values()].find((a) => typeof a.id === "string" && a.id.startsWith(`swarm-${name}-`))
+
+test("member permissions inherit the user's config by default (no blanket deny)", async () => {
+  const dir = await tempDir()
+  const { tools, agents, cleanup } = await boot(dir)
+  await call(
+    tools,
+    "swarm_run",
+    {
+      goal: "g",
+      tasks: [
+        { name: "pulse", role: "test", prompt: "x" },
+        { name: "scout", role: "research", prompt: "y" },
+      ],
+    },
+    LEAD,
+  )
+  const pulse = memberAgent(agents, "pulse").permissions
+  assert.ok(!pulse.some((r) => r.action === "*" && r.effect === "deny"), "no '* deny' that would override opencode.json")
+  assert.ok(!pulse.some((r) => r.action === "shell" || r.action === "external_directory"), "shell/external dirs follow the user's own rules")
+  assert.ok(pulse.some((r) => r.action === "swarm_post" && r.effect === "allow"))
+  const scout = memberAgent(agents, "scout").permissions
+  assert.deepEqual(
+    scout.filter((r) => r.effect === "deny"),
+    [{ action: "edit", resource: "*", effect: "deny" }],
+    "read-only roles only add an edit deny",
+  )
+  await cleanup()
+})
+
+test("memberPermission: 'sandbox' keeps the strict allowlists, rule lists are appended per role", async () => {
+  const dir = await tempDir()
+  const sandbox = await boot(dir, { options: { memberPermission: "sandbox" } })
+  await call(sandbox.tools, "swarm_run", { goal: "g", tasks: [{ name: "pulse", role: "test", prompt: "x" }] }, LEAD)
+  const strict = memberAgent(sandbox.agents, "pulse").permissions
+  assert.deepEqual(strict[0], { action: "*", resource: "*", effect: "deny" })
+  assert.ok(strict.some((r) => r.action === "external_directory" && r.effect === "allow"), "sandbox code/test roles may read outside the project")
+  await sandbox.cleanup()
+
+  const dir2 = await tempDir()
+  const rules = await boot(dir2, {
+    options: {
+      memberPermission: {
+        all: [{ action: "shell", resource: "rm *", effect: "deny" }],
+        research: [{ action: "shell", resource: "*", effect: "ask" }],
+        bogus: "ignored",
+      },
+    },
+  })
+  await call(
+    rules.tools,
+    "swarm_run",
+    {
+      goal: "g",
+      tasks: [
+        { name: "scout", role: "research", prompt: "x" },
+        { name: "mason", role: "code", prompt: "y" },
+      ],
+    },
+    LEAD,
+  )
+  const scout = memberAgent(rules.agents, "scout").permissions
+  const mason = memberAgent(rules.agents, "mason").permissions
+  assert.deepEqual(scout.slice(-2), [
+    { action: "shell", resource: "rm *", effect: "deny" },
+    { action: "shell", resource: "*", effect: "ask" },
+  ])
+  assert.deepEqual(mason.at(-1), { action: "shell", resource: "rm *", effect: "deny" })
+  assert.ok(!mason.some((r) => r.effect === "ask"))
+  await rules.cleanup()
+})
+
+test("a pending permission prompt is surfaced (not stuck) in progress, state and status", async () => {
+  const dir = await tempDir()
+  const updates = []
+  let seen
+  const env = await boot(dir, {
+    options: { stuckMinutes: 0.0005 },
+    behaviour: () => ({
+      delay: 60,
+      during: async ({ sessionID }) => {
+        env.bus.emit({ type: "permission.asked", data: { id: "per_1", sessionID, action: "shell", resources: ["getprop ro.build.version.release"] } })
+        await sleep(400)
+        seen = {
+          state: await env.rpc.handlers.get("swarm").state({ sessionID: LEAD.sessionID }),
+          status: (await call(env.tools, "swarm_status", {}, LEAD)).content,
+        }
+        env.bus.emit({ type: "permission.replied", data: { sessionID, requestID: "per_1", reply: "once" } })
+        await sleep(20)
+      },
+      reply: "battery 80%\nRESULT: DONE — checked",
+    }),
+  })
+  const out = await call(env.tools, "swarm_run", { goal: "phone", tasks: [{ name: "pulse", role: "test", prompt: "check" }] }, { ...LEAD, progress: async (m) => updates.push(m) })
+  const pulse = seen.state.members.find((m) => m.name === "pulse")
+  assert.equal(pulse.state, "permission")
+  assert.equal(pulse.stuck, false, "waiting on the user is not stuck")
+  assert.equal(pulse.permission.action, "shell")
+  assert.ok(pulse.sessionID, "the session to answer it in is exposed")
+  assert.equal(seen.state.attention[0].kind, "permission")
+  assert.match(seen.status, /permission · pulse: needs permission: shell getprop/)
+  assert.ok(updates.some((u) => /⚠ pulse .*needs permission: shell getprop/.test(u.output) && /1 needs you/.test(u.title)))
+  assert.match(out.content, /1\/1 done ✓/)
+  await env.cleanup()
+})
+
+test("a permission refusal is not retried: the member NEEDS THE USER and is blocked, not failed", async () => {
+  const dir = await tempDir()
+  const { tools, log, cleanup } = await boot(dir, {
+    behaviour: () => ({
+      reply: "I could not run anything.\nRESULT: BLOCKED — shell execution is permission-denied for this agent (cannot run getprop/uname)",
+    }),
+  })
+  const out = await call(tools, "swarm_run", { goal: "phone", tasks: [{ name: "pulse", role: "test", prompt: "check" }] }, LEAD)
+  assert.equal(log.prompts.length, 1, "no pointless retry")
+  assert.match(out.content, /1 member\(s\), 0 ok, 1 blocked, 0 failed/)
+  assert.match(out.content, /⚠ pulse NEEDS THE USER: permission refused/)
+  assert.equal(out.metadata.blocked, 1)
+  assert.equal(out.metadata.failed, 0)
+  const manifest = JSON.parse(await readFile(join(dir, out.metadata.directory.replace(/^.*?\.swarm/, ".swarm"), "manifest.json"), "utf8").catch(async () => readFile(join(out.metadata.directory, "manifest.json"), "utf8")))
+  assert.equal(manifest.results[0].status, "blocked")
+  const status = await call(tools, "swarm_status", {}, LEAD)
+  assert.match(status.content, /needs-user · pulse: permission refused/)
+  await cleanup()
+})
+
+test("a prompt the user rejected marks the turn as needing the user", async () => {
+  const dir = await tempDir()
+  const env = await boot(dir, {
+    behaviour: () => ({
+      during: async ({ sessionID }) => {
+        env.bus.emit({ type: "permission.asked", data: { id: "per_9", sessionID, action: "external_directory", resources: ["/proc/*"] } })
+        await sleep(10)
+        env.bus.emit({ type: "permission.replied", data: { sessionID, requestID: "per_9", reply: "reject" } })
+        await sleep(10)
+      },
+      reply: "could not read it\nRESULT: BLOCKED — need /proc",
+    }),
+  })
+  const out = await call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "pulse", role: "research", prompt: "x" }] }, LEAD)
+  assert.equal(env.log.prompts.length, 1)
+  assert.match(out.content, /NEEDS THE USER: permission refused — external_directory \/proc\/\* \(rejected by the user\)/)
+  await env.cleanup()
+})
+
+test("the local state server starts lazily on the first wave and writes ui.port", async () => {
+  const dir = await tempDir()
+  const { tools, cleanup } = await boot(dir, { behaviour: () => ({ delay: 200 }) })
+  const run = call(tools, "swarm_run", { goal: "g", tasks: [{ name: "a", role: "code", prompt: "x" }] }, LEAD)
+  await sleep(100)
+  const port = Number(await readFile(join(dir, ".swarm", "lead_1", "ui.port"), "utf8"))
+  assert.ok(port > 0)
+  const live = JSON.parse((await get(port, "/api/state")).body)
+  assert.equal(live.waves.length, 1, "the running wave is in the state")
+  assert.equal(live.waves[0].members[0].name, "a")
+  assert.equal(live.stats.working, 1)
+  await run
+  const after = JSON.parse((await get(port, "/api/state")).body)
+  assert.equal(after.waves.length, 0)
+  assert.equal(after.lastWave.done, 1)
+  await cleanup()
+
+  const dir2 = await tempDir()
+  const off = await boot(dir2, { options: { localServer: false } })
+  await call(off.tools, "swarm_run", { goal: "g", tasks: [{ name: "a", role: "code", prompt: "x" }] }, LEAD)
+  await assert.rejects(readFile(join(dir2, ".swarm", "lead_1", "ui.port"), "utf8"))
+  await off.cleanup()
+})
+
+test("RPC: state by lead or member session, nothing for others, change events pushed", async () => {
+  const dir = await tempDir()
+  const { tools, rpc, sessions, cleanup } = await boot(dir)
+  assert.equal(rpc.definitions[0].id, "swarm")
+  const handlers = rpc.handlers.get("swarm")
+  assert.deepEqual(await handlers.state({ sessionID: "nobody" }), { found: false })
+  await call(tools, "swarm_run", { goal: "ship", tasks: [{ name: "scout", role: "research", prompt: "x" }] }, LEAD)
+  const state = await handlers.state({ sessionID: LEAD.sessionID })
+  assert.equal(state.found, true)
+  assert.equal(state.goal, "ship")
+  assert.equal(state.members[0].state, "done")
+  const memberSession = [...sessions.keys()][0]
+  const viaMember = await handlers.state({ sessionID: memberSession })
+  assert.equal(viaMember.lead, "lead_1")
+  await sleep(300)
+  assert.ok(rpc.emitted.some((e) => e.type === "rpc.swarm.changed" && e.data.session === "lead_1"))
+  await cleanup()
+})
+
+test("TUI layout: the strip fits phone widths and says who needs permission", async () => {
+  const { stripLines, lineText, cells, diffNotices } = await import("../tui-view.ts")
+  const now = Date.parse("2026-12-06T14:01:04Z")
+  const state = {
+    found: true,
+    members: [
+      { name: "pulse", role: "test", status: "working", state: "permission", permission: { text: "shell getprop ro.build.version.release" } },
+      { name: "a-very-long-member-name", role: "research", status: "working", state: "working", activity: { text: "tool · edit" } },
+    ],
+    waves: [
+      {
+        id: "w1",
+        startedAt: "2026-12-06T14:00:00Z",
+        done: 0,
+        members: [
+          { name: "pulse", role: "test", state: "permission", permission: "shell getprop ro.build.version.release", startedAt: Date.parse("2026-12-06T14:00:00Z") },
+          { name: "a-very-long-member-name", role: "research", state: "working", activity: "tool · edit", startedAt: Date.parse("2026-12-06T14:00:00Z") },
+        ],
+      },
+    ],
+  }
+  for (const width of [45, 50, 60, 100]) {
+    const lines = stripLines(state, { width, now, frame: 0 }).map(lineText)
+    assert.ok(lines.every((line) => cells(line) <= width), `fits ${width}: ${JSON.stringify(lines)}`)
+    assert.match(lines[0], /⬢ swarm · 0\/2 done · ⚠ 1 needs you · 1:04/)
+    assert.match(lines[1], /^ {2}⚠ pulse needs permission: shell/)
+  }
+  assert.deepEqual(stripLines({ found: true, members: [] }, { width: 50, now, frame: 0 }), [], "hidden without a swarm")
+  const notices = diffNotices(
+    { found: true, members: [{ name: "x", role: "code", status: "working", state: "working" }], waves: [{ id: "w1", startedAt: "", done: 0, members: [] }] },
+    {
+      found: true,
+      members: [{ name: "x", role: "code", status: "idle", state: "needs-user", needs: "permission refused — shell", finishedAt: "t1" }],
+      waves: [],
+      lastWave: { id: "w1", startedAt: "", done: 0, total: 1, open: 1, members: [] },
+    },
+  )
+  assert.deepEqual(
+    notices.map((n) => [n.variant, n.title]),
+    [
+      ["warning", "⚠ x needs you"],
+      ["warning", "⬢ swarm wave finished"],
+    ],
+  )
+})

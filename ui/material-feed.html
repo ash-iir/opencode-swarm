@@ -266,6 +266,15 @@ button.to::after { content: ""; position: absolute; inset: -6px -2px; }
 .st.failed, .st.fail { background: var(--error-container); color: var(--on-error-container); }
 .st.ok { background: var(--success-container); color: var(--on-success-container); }
 .st.queued { background: var(--sc-highest); color: var(--on-surface-variant); }
+:root { --amber: #8a5a00; --amber-container: #ffe1a8; --on-amber-container: #2b1d00; }
+@media (prefers-color-scheme: dark) { :root { --amber: #ffcf6e; --amber-container: #5c4200; --on-amber-container: #ffe1a8; } }
+.st.sw-warn { background: var(--amber-container); color: var(--on-amber-container); }
+.st.sw-info { background: var(--sc-highest); color: var(--primary); }
+.st.sw-ok { background: var(--success-container); color: var(--on-success-container); }
+.msg.typing.warn .bubble { background: var(--amber-container); color: var(--on-amber-container); }
+.m-line.warn { color: var(--amber); font-weight: 600; }
+.unr { font-size: 11px; font-weight: 700; color: var(--primary); margin-left: 4px; }
+.seg-blocked { background: var(--amber); }
 .totals { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 8px; margin-bottom: 4px; }
 .totals .stat { background: var(--sc-low); }
 
@@ -647,14 +656,14 @@ button.to::after { content: ""; position: absolute; inset: -6px -2px; }
   function waveInfo() {
     var run = S && S.runs && S.runs[0]
     if (!run) return null
-    var c = { ok: 0, working: 0, queued: 0, failed: 0 }
-    ;(run.members || []).forEach(function (m) { if (c[m.status] != null) c[m.status]++ })
+    var c = { ok: 0, working: 0, queued: 0, blocked: 0, failed: 0 }
+    ;(run.members || []).forEach(function (m) { var st = SwarmUI.runStatus(m); if (c[st] != null) c[st]++ })
     return { run: run, c: c, total: (run.members || []).length, running: !run.endedAt }
   }
   function barHtml(c, total) {
     if (!total) return '<div class="bar" aria-hidden="true"></div>'
     var html = ""
-    ;["ok", "failed", "working", "queued"].forEach(function (k) {
+    ;["ok", "blocked", "failed", "working", "queued"].forEach(function (k) {
       if (c[k]) html += '<span class="seg-' + k + '" style="flex:' + c[k] + '"></span>'
     })
     return '<div class="bar" role="img" aria-label="' + c.ok + " done, " + c.working + " working, " + c.queued + " queued, " + c.failed + ' failed">' + html + "</div>"
@@ -673,6 +682,7 @@ button.to::after { content: ""; position: absolute; inset: -6px -2px; }
     var pill = !w ? '<span class="pill idle">No waves yet</span>'
       : w.running ? '<span class="pill run">' + icon("timer", "sm") + "Wave running</span>"
       : w.c.failed ? '<span class="pill fail">' + icon("alert", "sm") + "Wave had failures</span>"
+      : w.c.blocked ? '<span class="pill fail" style="background:var(--amber-container);color:var(--on-amber-container)">' + icon("alert", "sm") + "Wave blocked</span>"
       : '<span class="pill ok">' + icon("check", "sm") + "Wave finished</span>"
     var html = '<div class="card mission">'
       + '<div class="m-row"><span class="overline">Mission</span>' + pill + "</div>"
@@ -686,6 +696,7 @@ button.to::after { content: ""; position: absolute; inset: -6px -2px; }
         + '<span><i class="dot seg-ok"></i><b>' + w.c.ok + "</b> done</span>"
         + '<span><i class="dot seg-working" style="animation:none"></i><b>' + w.c.working + "</b> working</span>"
         + '<span><i class="dot seg-queued"></i><b>' + w.c.queued + "</b> queued</span>"
+        + (w.c.blocked ? '<span><i class="dot seg-blocked"></i><b>' + w.c.blocked + "</b> blocked</span>" : "")
         + (w.c.failed ? '<span><i class="dot seg-failed"></i><b>' + w.c.failed + "</b> failed</span>" : "")
         + '<span class="elapsed" title="Wave elapsed time">' + icon("timer", "sm")
         + (w.running ? '<span data-since="' + st + '"></span>' : "<span>" + esc(fmtDur(en - st)) + "</span>") + "</span>"
@@ -696,10 +707,11 @@ button.to::after { content: ""; position: absolute; inset: -6px -2px; }
   }
   function statsHtml() {
     var tok = S.tokens || {}
-    return stat(S.members.length, "members", S.concurrency ? "max " + S.concurrency + " at once" : "")
-      + stat(workingCount(), "working")
+    var needy = S.members.filter(function (m) { var st = SwarmUI.state(m); return st === "permission" || st === "needs-user" }).length
+    return stat(S.members.length, S.members.length === 1 ? "member" : "members")
+      + (needy ? stat("⚠ " + needy, "need" + (needy === 1 ? "s" : "") + " you") : stat(workingCount(), "working"))
       + stat(S.head || 0, "messages")
-      + stat(fmtTok((tok.input || 0) + (tok.output || 0)), "tokens", "in " + fmtTok(tok.input) + " · out " + fmtTok(tok.output))
+      + stat(SwarmUI.tokens(tok), "tokens", "in " + fmtTok(tok.input) + " · out " + fmtTok(tok.output))
   }
   function stat(v, k, extra) {
     return '<div class="stat"' + (extra ? ' title="' + esc(extra) + '"' : "") + '><div class="v">' + esc(v) + '</div><div class="k">' + esc(k) + (extra ? '<span class="x"> · ' + esc(extra) + "</span>" : "") + "</div></div>"
@@ -764,12 +776,13 @@ button.to::after { content: ""; position: absolute; inset: -6px -2px; }
       + "</div></div></div>"
   }
   function typingHtml(m) {
-    var a = m.activity, txt = a && a.text ? a.text : "working"
+    var a = m.activity, txt = a && a.text ? a.text : "working", si = SwarmUI.info(m), warn = si.tone === "warn"
+    if (warn || si.state === "waiting") txt = si.glyph + " " + (si.detail || si.label)
     var st = parseT(m.startedAt)
-    return '<div class="msg typing" data-typing="' + esc(m.name) + '">'
-      + avatar(m.name, { button: true, pulse: true })
+    return '<div class="msg typing' + (warn ? " warn" : "") + '" data-typing="' + esc(m.name) + '">'
+      + avatar(m.name, { button: true, pulse: !warn })
       + '<div class="msg-body"><div class="meta"><span class="who">' + esc(m.name) + '</span><span class="role">' + esc(m.role) + "</span>"
-      + '<span>is working' + (isNaN(st) ? "" : ' · <span class="time" data-since="' + st + '"></span>') + "</span></div>"
+      + '<span>' + (si.state === "permission" || si.state === "needs-user" ? "needs you" : si.state === "stuck" ? "is stuck" : si.state === "waiting" ? "is waiting" : "is working") + (isNaN(st) ? "" : ' · <span class="time" data-since="' + st + '"></span>') + "</span></div>"
       + '<div class="bubble"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="act' + (/^\$/.test(txt) ? " mono" : "") + '">' + esc(txt) + "</span></div>"
       + (m.task ? '<div class="subline">' + esc(m.task) + "</div>" : "")
       + "</div></div>"
@@ -873,9 +886,9 @@ button.to::after { content: ""; position: absolute; inset: -6px -2px; }
     var ms = S.members
     var counts = { all: ms.length, working: 0, idle: 0, failed: 0 }
     ms.forEach(function (m) { if (counts[m.status] != null) counts[m.status]++ })
-    $("#team-sub").textContent = ms.length ? ms.length + " member" + (ms.length > 1 ? "s" : "") + (S.concurrency ? " · up to " + S.concurrency + " at once" : "") : ""
+    $("#team-sub").textContent = ms.length ? ms.length + " member" + (ms.length > 1 ? "s" : "") : ""
     var tok = S.tokens || {}
-    setHtml($("#totals"), stat(ms.length, "members") + stat(counts.working, "working") + stat(S.head || 0, "messages") + stat(fmtTok((tok.input || 0) + (tok.output || 0)), "tokens", "in " + fmtTok(tok.input) + " · out " + fmtTok(tok.output)), "totals")
+    setHtml($("#totals"), stat(ms.length, ms.length === 1 ? "member" : "members") + stat(counts.working, "working") + stat(S.head || 0, "messages") + stat(SwarmUI.tokens(tok), "tokens", "in " + fmtTok(tok.input) + " · out " + fmtTok(tok.output)), "totals")
     var chipsHtml = ["all", "working", "idle", "failed"].map(function (k) {
       var label = k === "all" ? "All" : k[0].toUpperCase() + k.slice(1)
       return chip("<span>" + label + '</span> <span class="n">' + counts[k] + "</span>", ui.teamFilter === k, 'data-tf="' + k + '"', k === "failed" ? "danger" : "", true)
@@ -893,13 +906,16 @@ button.to::after { content: ""; position: absolute; inset: -6px -2px; }
     setHtml($("#team"), html, "team")
   }
   function statusChip(m) {
+    var si = SwarmUI.info(m)
+    if (si.tone === "warn" || si.state === "waiting") return '<span class="st sw-' + si.tone + '">' + esc(si.glyph + " " + si.label[0].toUpperCase() + si.label.slice(1)) + "</span>" + (si.unread ? '<span class="unr">✉' + si.unread + "</span>" : "")
     if (m.status === "working") return '<span class="st working">Working' + (parseT(m.startedAt) ? ' · <span data-since="' + parseT(m.startedAt) + '"></span>' : "") + "</span>"
     if (m.status === "failed") return '<span class="st failed">' + icon("alert", "sm") + "Failed</span>"
     return '<span class="st idle">Idle</span>'
   }
   function memberRow(m) {
-    var lines = ""
-    if (m.status === "working") {
+    var lines = "", si = SwarmUI.info(m)
+    if (si.tone === "warn" && si.detail) lines += '<span class="m-line warn">⚠ ' + esc(si.detail) + "</span>"
+    else if (m.status === "working") {
       var a = m.activity && m.activity.text ? m.activity.text : "working"
       lines += '<span class="m-line now"><span class="' + (/^\$/.test(a) ? "mono" : "") + '">● ' + esc(a) + "</span></span>"
     }
@@ -994,6 +1010,7 @@ button.to::after { content: ""; position: absolute; inset: -6px -2px; }
         + (m.status === "working" ? '<circle class="halo" cx="' + P.x.toFixed(1) + '" cy="' + P.y.toFixed(1) + '" r="' + (r + 3) + '"/>' : "")
         + '<circle class="body" cx="' + P.x.toFixed(1) + '" cy="' + P.y.toFixed(1) + '" r="' + r + '"/>'
         + '<text x="' + P.x.toFixed(1) + '" y="' + P.y.toFixed(1) + '" font-size="' + (r * .72).toFixed(1) + '">' + esc(initials(m.name)) + "</text>"
+        + (SwarmUI.info(m).tone === "warn" ? '<circle cx="' + P.x.toFixed(1) + '" cy="' + P.y.toFixed(1) + '" r="' + (r + 2) + '" fill="none" stroke="var(--amber)" stroke-width="3"/><text x="' + (P.x + r * .8).toFixed(1) + '" y="' + (P.y - r * .8).toFixed(1) + '" font-size="13" style="fill:var(--amber);font-weight:800">⚠</text>' : "")
         + (n <= 20 ? '<text class="lbl" x="' + P.x.toFixed(1) + '" y="' + (P.y + r + 11).toFixed(1) + '" font-size="11">' + esc(short) + "</text>" : "")
         + "</g>"
     })

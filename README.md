@@ -14,8 +14,11 @@ A lead agent that builds its own team of persistent, named specialists.
   mentions, peer questions (`swarm_ask`), waiting on a teammate (`swarm_wait`),
   unread cursors and wake modes.
 - Every member ends with `RESULT: DONE | BLOCKED | FAILED`. Anything that is not
-  DONE is continued once automatically, and `swarm_run` tells the lead what is
-  still open, so the lead keeps going until the goal is verified.
+  DONE is continued once automatically (except a refused permission, which needs
+  you, not a retry), and `swarm_run` tells the lead what is still open, so the lead
+  keeps going until the goal is verified.
+- Inside OpenCode's terminal UI the swarm is live: a strip above the prompt, a roster
+  in the sidebar, the full hive with `/hive`, and toasts (see [Inside OpenCode](#inside-opencode)).
 - Full reports are written to `.swarm/<session>/runs/<run-id>/`, the roster lives
   in `.swarm/<session>/members.json`.
 
@@ -31,7 +34,8 @@ It clones the plugin into `~/.config/opencode/plugins/swarm`, runs
 `npm install`, adds the path to `plugins` and sets `default_agent` to `swarm`,
 keeping the rest of your config. Re-run the same command to update.
 
-Then reload OpenCode (`/reload`) and type `/swarm` in any session.
+Then reload OpenCode (`/reload`) and type `/swarm` in any session. The TUI part
+(live strip, sidebar, `/hive`) loads automatically — no extra config.
 
 Manual install:
 
@@ -94,8 +98,60 @@ Members coordinate on the board:
 
 ## Roles
 
-`research`, `code`, `test`, `review`, `docs` — each with its own permissions.
+`research`, `code`, `test`, `review`, `docs` — each with its own instructions.
 Optional per-member model override: `provider/model` or `provider/model#variant`.
+
+## Member permissions
+
+By default (`"memberPermission": "inherit"`) members follow **your own OpenCode
+permissions** — the `permissions` in your global and project `opencode.json`, exactly
+like the built-in build agent. The swarm adds only what it must:
+
+- `allow` for its own board tools (`swarm_post`, `swarm_read`, `swarm_wait`, `swarm_ask`, …);
+- `edit` `deny` for the read-only roles `research` and `review`.
+
+Nothing else is granted or taken away: if your config asks before `shell`, members ask
+too; if it allows reading outside the project (the V2 default), members can read
+`/proc`, `/sys`, … like any agent. (Older versions started every member from a blanket
+`* deny` plus a short allowlist. Because OpenCode appends agent rules *after* yours,
+that silently overrode your config — on Android/Termux members could not run
+`getprop`/`uname`/`df` or read `/proc` and ended BLOCKED.)
+
+**When a member hits a permission prompt** it is not stuck and not failed: the TUI strip
+shows `⚠ pulse needs permission: shell getprop …`, a toast pops up (plus a system
+notification when the terminal is in the background), `/hive` lists it under *Needs
+attention* and `o` opens that member's session so you can answer the prompt. The
+dashboards mark the member amber ⚠ "needs permission".
+
+**When a permission is refused** (a deny rule, or you rejected the prompt) the member is
+not retried — the same call would be refused again. It ends **BLOCKED · needs you** with
+the reason; the wave summary counts it as blocked (never as failed) and tells the lead to
+ask you which permission to grant, then continue that member with `swarm_send`.
+
+Set member permissions explicitly with the `memberPermission` plugin option:
+
+```json
+{
+  "plugins": [
+    {
+      "package": "/absolute/path/to/plugins/swarm",
+      "options": {
+        "memberPermission": {
+          "all": [{ "action": "shell", "resource": "rm *", "effect": "deny" }],
+          "research": [{ "action": "shell", "resource": "*", "effect": "ask" }]
+        }
+      }
+    }
+  ]
+}
+```
+
+| Value | Members get |
+| --- | --- |
+| `"inherit"` (default) | Your opencode.json rules + board tools + `edit` deny for research/review. |
+| `[rules…]` | The default plus these rules for every member (appended, so they win). |
+| `{ "all": [...], "<role>": [...] }` | The default plus `all` rules, then the role's rules. |
+| `"sandbox"` | The old strict per-role allowlists (everything else denied); code/test may shell and read outside the project, research/review get a read-only shell allowlist. |
 
 ## Config
 
@@ -121,6 +177,11 @@ Plugin options:
 | `waitSeconds` / `askSeconds` | 120 / 300 | Default `swarm_wait` / `swarm_ask` timeouts (capped at `timeoutMs`). |
 | `reportChars` / `outputChars` | 1500 / 9000 | Report characters per member, and per wave, in the lead's tool output. |
 | `notify` | false | Send a phone notification (OpenCode push) when a wave ends. |
+| `memberPermission` | `"inherit"` | Member permissions, see [Member permissions](#member-permissions). |
+| `localServer` | true | Start the local state server (127.0.0.1) on the first wave, so the TUI fallback and the dashboards find it. `/swarm` still starts it on demand when `false`. |
+
+TUI options (same plugin entry, read by the TUI part): `hiveKey` (default `<leader>h`,
+`false` for none) and `toasts` (default `true`).
 
 ## Dashboard
 
@@ -136,7 +197,7 @@ remembered in the browser (cookie); `/?ui=<id>` opens one directly.
 | `mission-control` (default) | Mission Control | Calm ops console: roster table, run timeline bars, radial hive, log board |
 | `material-feed` | Team Chat | Material 3, light/dark: the board reads like a group chat, working members "typing" |
 | `spatial-hive` | Living Hive | Full-screen hive graph, live wires with particles, pan / pinch-zoom |
-| `kanban-board` | Work Board | Queued / Working / Done / Failed columns, swipeable on phone |
+| `kanban-board` | Work Board | Queued / Working / Needs you / Done / Failed columns, swipeable on phone |
 | `editorial-terminal` | Terminal | Monospace, keyboard-first, command palette (Ctrl/Cmd+K), markdown reports |
 
 Set the default with the plugin option `"ui": "kanban-board"`.
@@ -148,6 +209,13 @@ and last report (copy button) and its messages, the hive of who talks to whom, r
 runs, and the shared board with search and filters. All are single offline HTML files
 in `ui/`, mobile-first and checked at 360 px, 390 px and desktop widths.
 
+All five use one state vocabulary (`state` per member, shared by the TUI): ◉ working,
+◷ waiting, ⚠ stuck, ⚠ needs permission, ⚠ needs you, ◐ blocked, ✕ failed, ? no result,
+✓ done, plus ✉ unread board posts. Attention states are amber with ⚠; BLOCKED is never
+counted as failed. Header totals read "1 member", "N working" (the concurrency limit is
+not mixed in) and tokens show "—" until the first usage arrives — token counts update
+live from OpenCode's usage events while members work.
+
 Updates are pushed over Server-Sent Events (`/api/events`), with automatic fallback
 to polling `/api/state` every 2 s; the header pill shows LIVE / RECONNECTING / OFFLINE.
 The server only answers requests whose `Host` is `127.0.0.1`/`localhost`.
@@ -155,11 +223,14 @@ The server only answers requests whose `Host` is `127.0.0.1`/`localhost`.
 equivalent.
 
 `/api/state` additionally carries, per member, `wakeMode`, `unread`, `lastReadSeq`,
-`waiting`, `waitingSince`, `waitingFor`, `outcome`, `result`, `retries` and `stuck`; board
-rows carry `mentions` and `kind`; and `attention` lists stuck, error/quota, blocked and
+`waiting`, `waitingSince`, `waitingFor`, `outcome`, `result`, `retries`, `stuck`, `state`,
+`sessionID`, `permission` (a pending prompt) and `needs`; top level `stats`, `waves`
+(running waves with per-member live state) and `lastWave`; board rows carry `mentions`
+and `kind`; and `attention` lists permission, needs-user, stuck, error/quota, blocked and
 unverified members. All existing fields are unchanged.
 
-The port is written to `.swarm/<session>/ui.port` for manual opening. Each
+The server starts lazily on the first wave and writes its port to
+`.swarm/<session>/ui.port`. Each
 session gets its own dashboard server and its own data — two sessions are never
 mixed in one view. Servers and the event subscription are closed when the plugin unloads.
 
@@ -195,14 +266,59 @@ once, automatically, into the coordinator session that owned them.
 
 ## Inside OpenCode
 
-- `swarm_run` and `swarm_send` stream live tool metadata while they run (the plugin
-  API's `progress`): a `title` like `⬢ swarm · 2/3 done · 1 running · 1m04s` and an
-  `output` with one line per member — glyph, name, role, elapsed time and current activity
-  (`tool · edit`, `$ npm test`, `waiting for @scout`, `retry 1 · …`, `stuck · …`).
-- Final outputs are compact aligned tables; long reports are cut to a budget with a
-  pointer to the full report file, so the lead's context stays small.
-- Toasts are a TUI-plugin API in OpenCode; this server plugin cannot raise them. With
-  `notify: true` it sends a phone notification instead (`experimental.push`).
+The package has a TUI part (`exports["./tui"]` → `tui.tsx`) next to the server part.
+OpenCode loads it **automatically** for every plugin listed in `opencode.json` — the
+installer's entry is enough; `cli.json` is only needed for TUI-only packages.
+
+**Live strip** (above the prompt, only in a session that has a swarm — the lead session
+or one of its member sessions). While a wave runs:
+
+```
+ ⠙ ⬢ swarm · 1/4 done · ⚠ 1 needs you · 0:42      /hive
+   ◉ scout research  0:42  tool · edit
+   ⚠ pulse needs permission: shell getprop ro.build.…
+   ◉ vera  review    0:42  tool · grep
+```
+
+One line per member that is still working or waiting on you (finished ones fold into the
+count), a spinner, elapsed time and live activity. Lines are cut to the terminal width, so
+it stays on one row each on a 45–60 column phone. When the wave ends it collapses to one
+line: `⬢ swarm · 4 members · ✓3 ◐1 · last wave 3/4 · 2m ago`.
+
+**Sidebar** — the roster: glyph, name, role, unread `✉`, and what each member is doing
+or its last result.
+
+**`/hive`** (also `<leader>h` and the command palette: "Swarm: open the hive") opens the
+`swarm.hive` session panel: mission, a members table (state, role, runs, time, unread,
+now / last result), *Needs attention* (permission prompts, needs-you, stuck, blocked,
+failed) and the last 30 board posts with `@mentions` highlighted. Keys inside: `j`/`k`
+scroll, `space`/`pageup` page, `f` full screen, `o` open the member session that needs
+you, `esc` close. "Swarm: open the member that needs you" is in the palette too.
+
+**Toasts** for member ✓ done / ◐ blocked / ✕ failed / ⚠ needs you, a permission
+prompt, a stuck member and the end of a wave; the same events raise a system
+notification (and sound) only when the terminal is in the background.
+
+How it gets its data: the server part registers an RPC (`rpc.ts`, method `state`, event
+`changed`); the TUI calls it through the OpenCode client — so it also works against a
+remote server — polls once a second while a wave runs (slower when idle) and refetches
+immediately on a pushed change, a tool progress event or a permission prompt. If the RPC
+is unavailable it falls back to the local state server (`.swarm/<session>/ui.port`). No
+swarm → nothing is drawn.
+
+The TUI part is written without JSX syntax and imports Solid through OpenTUI's
+`opentui:runtime-module:*` ids, the approach the OpenCode issue tracker documents for
+installed plugins (anomalyco/opencode#39986, #62666): it always uses OpenCode's own
+Solid runtime, so the strip keeps repainting even when the plugin lives under
+`node_modules`. `@opentui/*` and `solid-js` are optional peers; nothing is bundled.
+
+Without the TUI part (other clients), `swarm_run` / `swarm_send` still stream tool
+metadata (`progress`): a title like `⬢ swarm · 2/3 done · 1 needs you · 1m04s` and one
+line per member. Final outputs open with a two-line headline
+(`⬢ swarm wave · 3/4 done · 1m04s` / `4 member(s), 3 ok, 1 blocked, 0 failed · 1 open`)
+and compact aligned rows; long reports are cut to a budget with a pointer to the full
+report file, so the lead's context stays small. With `notify: true` the server also sends
+a phone notification (`experimental.push`) when a wave ends.
 
 ## Performance
 
@@ -218,7 +334,9 @@ Requires Node 22.18+ for the tests (they import `index.ts` directly).
 ```sh
 npm install
 npm test          # end-to-end tests against an in-memory OpenCode context
-npm run typecheck # tsc against @opencode/plugin types
+npm run typecheck # tsc: server, RPC contract and TUI part
+npm run test:tui  # headless render of the TUI part (needs Bun): strip, sidebar, panel
+                  # at 50/100 columns from a real mid-wave swarm, plus repaint + toasts
 npm run demo      # fake swarm + live dashboard without OpenCode; open the printed URL
 ```
 

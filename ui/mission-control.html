@@ -89,7 +89,9 @@ main{max-width:1600px;margin:0 auto;padding:16px 16px 40px}
 .row[aria-current=true]{background:var(--s2);box-shadow:inset 2px 0 0 var(--acc)}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--q);justify-self:center}
 .dot.working{background:var(--acc);box-shadow:0 0 0 3px var(--acc-dim);animation:pulse 1.6s ease-in-out infinite}
-.dot.failed{background:var(--bad)}
+.dot.failed{background:var(--bad)}.dot.sw-warn{background:#ffd166!important;box-shadow:0 0 0 3px rgba(255,209,102,.2)!important}.dot.sw-info{background:#7aa7ff!important}.dot.sw-ok{background:var(--ok)}
+.st.sw-warn{color:#ffd166}.st.sw-info{color:#7aa7ff}.st.sw-ok{color:var(--ok)}.st.sw-fail{color:var(--bad)}.st.sw-muted{color:var(--tx3)}.act.sw-warn{color:#ffd166;font-weight:600}.unr{font-family:var(--mono);font-size:11px;color:#7aa7ff;margin-left:4px}
+.pbar .bk{background:#ffd166}.hive .n.sw-warn circle.c{stroke:#ffd166;stroke-width:3}
 .dot.idle.done{background:var(--ok)}
 @keyframes pulse{50%{box-shadow:0 0 0 6px rgba(233,162,59,0)}}
 .who{min-width:0}
@@ -402,8 +404,8 @@ function hl(text,q){
 function wave(){
   var runs=arr(S.runs),r=runs[0];
   if(!r)return {on:false,r:null};
-  var c={ok:0,working:0,queued:0,failed:0},ms=arr(r.members);
-  ms.forEach(function(m){if(c[m.status]!=null)c[m.status]++});
+  var c={ok:0,working:0,queued:0,blocked:0,failed:0},ms=arr(r.members);
+  ms.forEach(function(m){var st=SwarmUI.runStatus(m);if(c[st]!=null)c[st]++});
   return {on:!r.endedAt,r:r,c:c,n:ms.length};
 }
 function renderStrip(){
@@ -414,8 +416,8 @@ function renderStrip(){
     var c=w.c,n=Math.max(1,w.n),seg=function(k,cl){return c[k]?'<i class="'+cl+'" style="width:'+(c[k]/n*100)+'%"></i>':''};
     var el=w.on?'<span data-since="'+esc(w.r.startedAt)+'">'+dur(now()-pt(w.r.startedAt))+'</span>':dur(pt(w.r.endedAt)-pt(w.r.startedAt));
     h='<span class="wave-lbl'+(w.on?' on':'')+'">'+(w.on?'Wave running':'Wave done')+'</span>'+
-      '<div class="pbar" role="img" aria-label="'+c.ok+' done, '+c.working+' working, '+c.queued+' queued, '+c.failed+' failed">'+seg('ok','ok')+seg('failed','fl')+seg('working','wk')+seg('queued','qd')+'</div>'+
-      '<span class="wave-ct"><b>'+c.ok+'</b>/'+w.n+' done'+(c.working?' · <b>'+c.working+'</b> running':'')+(c.queued?' · '+c.queued+' q':'')+(c.failed?' · <b style="color:var(--bad)">'+c.failed+'</b> fail':'')+' · '+el+'</span>';
+      '<div class="pbar" role="img" aria-label="'+c.ok+' done, '+c.working+' working, '+c.queued+' queued, '+c.failed+' failed">'+seg('ok','ok')+seg('blocked','bk')+seg('failed','fl')+seg('working','wk')+seg('queued','qd')+'</div>'+
+      '<span class="wave-ct"><b>'+c.ok+'</b>/'+w.n+' done'+(c.working?' · <b>'+c.working+'</b> running':'')+(c.queued?' · '+c.queued+' q':'')+(c.blocked?' · <b style="color:#ffd166">'+c.blocked+'</b> blocked':'')+(c.failed?' · <b style="color:var(--bad)">'+c.failed+'</b> fail':'')+' · '+el+'</span>';
   }
   set('wave',h);
 }
@@ -425,15 +427,16 @@ function renderMission(){
   g.className='goal'+(goal?'':' none')+(long&&!gx?' clip':'');txt('goal',goal||'No mission set — the lead has not started a wave.');
   set('meta',esc(S.session||'')+(S.dir?' · '+esc(S.dir):'')+' · updated '+esc(clk(S.updated||S.now)));
   var ms=arr(S.members),wk=ms.filter(function(m){return m.status==='working'}).length,t=S.tokens||{};
-  set('kpis','<div class="kpi"><dt>Members</dt><dd>'+ms.length+'</dd></div>'+
-    '<div class="kpi"><dt>Working</dt><dd>'+wk+'<small>/'+(+S.concurrency||'—')+'</small></dd></div>'+
+  var needy=ms.filter(function(m){var s=SwarmUI.state(m);return s==='permission'||s==='needs-user'}).length;
+  set('kpis','<div class="kpi"><dt>'+(ms.length===1?'Member':'Members')+'</dt><dd>'+ms.length+'</dd></div>'+
+    (needy?'<div class="kpi"><dt style="color:#ffd166">Needs you</dt><dd style="color:#ffd166">⚠ '+needy+'</dd></div>':'<div class="kpi"><dt>Working</dt><dd>'+wk+'</dd></div>')+
     '<div class="kpi"><dt>Messages</dt><dd>'+(+S.head||arr(S.board).length)+'</dd></div>'+
-    '<div class="kpi"><dt>Tokens</dt><dd title="input '+(+t.input||0)+' / output '+(+t.output||0)+'">'+tok((+t.input||0)+(+t.output||0))+'<small> '+tok(t.input)+'↓'+tok(t.output)+'↑</small></dd></div>');
+    '<div class="kpi"><dt>Tokens</dt><dd title="input '+(+t.input||0)+' / output '+(+t.output||0)+'">'+SwarmUI.tokens(t)+((+t.input||0)+(+t.output||0)?'<small> '+tok(t.input)+'↓'+tok(t.output)+'↑</small>':'')+'</dd></div>');
   document.title=(wk?'● '+wk+' working · ':'')+(S.title||'Swarm')+' · Mission Control';
 }
 function sortedMembers(){
-  var o={working:0,failed:1,idle:2};
-  return arr(S.members).slice().sort(function(a,b){return (o[a.status]==null?3:o[a.status])-(o[b.status]==null?3:o[b.status])||String(a.name).localeCompare(String(b.name))});
+  var o={permission:0,'needs-user':1,stuck:2,working:3,waiting:4,blocked:5,failed:6,unverified:7};
+  return arr(S.members).slice().sort(function(a,b){var sa=SwarmUI.state(a),sb=SwarmUI.state(b);return (o[sa]==null?9:o[sa])-(o[sb]==null?9:o[sb])||String(a.name).localeCompare(String(b.name))});
 }
 function renderRoster(){
   var ms=sortedMembers();
@@ -441,12 +444,12 @@ function renderRoster(){
   txt('c-cap',S.concurrency?'max '+S.concurrency+' parallel':'');
   if(!ms.length){set('roster','<div class="empty"><b>No members yet</b>The lead spawns members when it starts a wave.</div>');return}
   set('roster',ms.map(function(m){
-    var st=m.status||'idle',sum=m.summary||'',bad=st==='failed'||isFail(sum),tk=m.tokens||{};
-    var act=m.activity&&m.activity.text?'<span class="act ell">▸ '+esc(m.activity.text)+'</span>':(st==='working'?'<span class="act">▸ working</span>':'');
+    var st=m.status||'idle',sum=m.summary||'',bad=st==='failed'||isFail(sum),tk=m.tokens||{},si=SwarmUI.info(m);
+    var act=si.tone==='warn'||si.state==='waiting'?'<span class="act ell sw-'+si.tone+'">'+esc(si.glyph+' '+(si.detail||si.label))+'</span>':m.activity&&m.activity.text?'<span class="act ell">▸ '+esc(m.activity.text)+'</span>':(st==='working'?'<span class="act">▸ working</span>':'');
     var last=st==='working'&&m.startedAt?'<b data-since="'+esc(m.startedAt)+'">'+dur(now()-pt(m.startedAt))+'</b>':'<b>'+dur(m.ms)+'</b>';
     return '<button class="row" type="button" data-m="'+esc(m.name)+'"'+(openName===m.name?' aria-current="true"':'')+'>'+
-      '<span class="dot '+esc(st)+(st==='idle'&&m.runs?' done':'')+'" aria-hidden="true"></span>'+
-      '<span class="who"><span class="nm ell">'+esc(m.name)+'</span><span class="tag">'+role(m.role)+'</span><span class="st '+esc(st)+'">'+esc(st)+'</span></span>'+
+      '<span class="dot '+esc(st)+(st==='idle'&&m.runs?' done':'')+(si.tone==='warn'||si.tone==='info'?' sw-'+si.tone:'')+'" aria-hidden="true"></span>'+
+      '<span class="who"><span class="nm ell">'+esc(m.name)+'</span><span class="tag">'+role(m.role)+'</span><span class="st sw-'+esc(si.tone)+'">'+esc(si.label)+'</span>'+(si.unread?'<span class="unr" title="unread board posts">✉'+si.unread+'</span>':'')+'</span>'+
       '<span class="c3" style="min-width:0">'+act+'<span class="task">'+(m.task?esc(m.task):'<span class="dim">no task</span>')+'</span></span>'+
       '<span class="mtask task">'+(m.task?esc(m.task):'<span class="dim">no task</span>')+'</span>'+
       '<span class="c4 res'+(bad?' bad':'')+'">'+(sum?esc(sum):'<span class="dim">—</span>')+'</span>'+
@@ -471,6 +474,7 @@ function renderHive(){
   names.forEach(function(n){var m=byName[n],P=pos[n],st=m?(m.status||'idle'):'ret',lab=n.length>12?n.slice(0,11)+'…':n;
     var ca=Math.cos(P[2]),lx=P[0]+ca*(nr+6),ly=P[1]+Math.sin(P[2])*(nr+6)+3.5,anc=Math.abs(ca)<.3?'middle':ca>0?'start':'end';
     if(Math.abs(ca)<.3)ly=P[1]+(Math.sin(P[2])>0?nr+13:-nr-5);
+    var nsi=m?SwarmUI.info(m):null;if(nsi&&nsi.tone==='warn')st+=' sw-warn';
     nodes+='<g class="n '+esc(st)+'" tabindex="0" role="button" data-m="'+esc(n)+'" aria-label="'+esc(n)+', '+esc(m?st:'retired')+'"><title>'+esc(n)+(m?' · '+esc(st):' · retired')+'</title>'+
       '<circle class="hit" cx="'+P[0].toFixed(1)+'" cy="'+P[1].toFixed(1)+'" r="'+(N>20?9:16)+'"/>'+
       '<circle class="c" cx="'+P[0].toFixed(1)+'" cy="'+P[1].toFixed(1)+'" r="'+nr+'"/>'+

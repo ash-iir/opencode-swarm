@@ -13,7 +13,7 @@
   --bg:#15120f; --bg2:#1b1713; --bg3:#231e19; --rule:#3a322a; --rule2:#2a241e;
   --fg:#efe7da; --fg2:#c9bdab; --mute:#9d907e;
   --acc:#eaa65b; --acc-bg:rgba(234,166,91,.12);
-  --ok:#a6c983; --bad:#f08072; --bad-bg:rgba(240,128,114,.10); --info:#93bce0;
+  --warn:#f2d15b; --ok:#a6c983; --bad:#f08072; --bad-bg:rgba(240,128,114,.10); --info:#93bce0;
   --sel:rgba(234,166,91,.09); --shadow:0 18px 60px rgba(0,0,0,.55);
   --hdr:44px;
 }
@@ -21,7 +21,7 @@
   --bg:#f4efe4; --bg2:#ece5d7; --bg3:#e4dbca; --rule:#c8bba5; --rule2:#ddd3c1;
   --fg:#1e1913; --fg2:#3d352b; --mute:#5f5446;
   --acc:#8f4f0b; --acc-bg:rgba(143,79,11,.09);
-  --ok:#36631c; --bad:#a3302a; --bad-bg:rgba(163,48,42,.07); --info:#22548a;
+  --warn:#7a5d00; --ok:#36631c; --bad:#a3302a; --bad-bg:rgba(163,48,42,.07); --info:#22548a;
   --sel:rgba(143,79,11,.07); --shadow:0 18px 50px rgba(60,40,10,.18);
 }
 *{box-sizing:border-box}
@@ -95,6 +95,9 @@ time{font-variant-numeric:tabular-nums}
 .mem .g{font:13px/1 var(--mono);color:var(--mute);grid-row:1}
 .mem.s-working .g{color:var(--acc)}
 .mem.s-failed .g{color:var(--bad)}
+.mem.s-warn .g,.mem .ln.warn{color:var(--warn)}.mem .ln.warn{font-weight:600}.mem.s-info .g{color:var(--info)}.mem .unr{color:var(--info);font:11px var(--mono);margin-left:6px}
+.bar .bl{color:var(--warn)}.legend .bl{color:var(--warn)}.st-warn{color:var(--warn)}
+.hive .hn.s-warn .dot{fill:var(--warn);stroke:var(--warn)}
 .mem .nm{font:600 14px/1.3 var(--mono);color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mem .role{font:11.5px/1.3 var(--mono);color:var(--mute);white-space:nowrap}
 .mem .ln{grid-column:2/4;font-size:13.5px;line-height:1.45;color:var(--fg2);margin-top:3px}
@@ -538,18 +541,18 @@ function isFail(t) { return /^\s*(FAILED|failed|error)\b/.test(String(t || ''));
 function isDone(t) { return /^\s*done:/i.test(String(t || '')); }
 function paint(el, key, fn) { if (S.keys[el.id] === key) return false; S.keys[el.id] = key; el.innerHTML = fn(); return true; }
 function waveInfo(r) {
-  var c = { ok: 0, working: 0, queued: 0, failed: 0 }, ms = arr(r && r.members);
-  ms.forEach(function (m) { if (c[m.status] != null) c[m.status]++; else c.queued++; });
+  var c = { ok: 0, working: 0, queued: 0, blocked: 0, failed: 0 }, ms = arr(r && r.members);
+  ms.forEach(function (m) { var st = SwarmUI.runStatus(m); if (c[st] != null) c[st]++; else c.queued++; });
   return { c: c, n: ms.length, running: r && !r.endedAt };
 }
 function bar(c) {
-  var tot = c.ok + c.failed + c.working + c.queued, fill = function (ch) { return ch.repeat(160); };
+  var tot = c.ok + c.failed + (c.blocked || 0) + c.working + c.queued, fill = function (ch) { return ch.repeat(160); };
   if (!tot) return '<span class="bar" aria-hidden="true"><span class="q" style="width:100%">' + fill('░') + '</span></span>';
-  var keys = ['ok', 'failed', 'working', 'queued'], ch = { ok: '█', failed: '█', working: '▓', queued: '░' }, cl = { ok: 'ok', failed: 'bad', working: 'wk', queued: 'q' };
+  var keys = ['ok', 'blocked', 'failed', 'working', 'queued'], ch = { ok: '█', blocked: '█', failed: '█', working: '▓', queued: '░' }, cl = { ok: 'ok', blocked: 'bl', failed: 'bad', working: 'wk', queued: 'q' };
   return '<span class="bar" aria-hidden="true">' + keys.map(function (k) { return c[k] ? '<span class="' + cl[k] + '" style="width:' + (c[k] / tot * 100).toFixed(3) + '%">' + fill(ch[k]) + '</span>' : ''; }).join('') + '</span>';
 }
 function legend(c) {
-  return '<span class="legend"><span class="ok">█ ' + c.ok + ' done</span><span class="wk">▓ ' + c.working + ' working</span><span>░ ' + c.queued + ' queued</span>' +
+  return '<span class="legend"><span class="ok">█ ' + c.ok + ' done</span><span class="wk">▓ ' + c.working + ' working</span><span>░ ' + c.queued + ' queued</span>' + (c.blocked ? '<span class="bl">█ ' + c.blocked + ' blocked</span>' : '') +
     (c.failed ? '<span class="bad">█ ' + c.failed + ' failed</span>' : '<span>' + c.failed + ' failed</span>') + '</span>';
 }
 
@@ -566,24 +569,25 @@ function renderMast() {
   var st = S.st, el = $('#mast');
   var r = st.runs[0], w = waveInfo(r), tok = st.tokens || {};
   var working = st.members.filter(function (m) { return m.status === 'working'; }).length;
-  var key = JSON.stringify([st.title, st.dir, st.session, st.goal, r, st.head, tok, working, st.members.length, st.concurrency, mqSplit.matches]);
+  var needy = st.members.filter(function (m) { var s = SwarmUI.state(m); return s === 'permission' || s === 'needs-user'; }).length;
+  var key = JSON.stringify([needy, st.title, st.dir, st.session, st.goal, r, st.head, tok, working, st.members.length, st.concurrency, mqSplit.matches]);
   paint(el, key, function () {
     var h = '<div class="kicker"><span>~ ' + esc(st.dir || '') + '</span><span>session ' + esc(st.session || '—') + '</span><span>max ' + esc(num(st.concurrency) || '—') + ' parallel</span></div>';
     h += '<h1 class="goal' + (st.goal ? ' clamped' : ' empty') + '" title="' + esc(st.goal || '') + '">' + (st.goal ? esc(st.goal) : 'No mission yet — the lead has not set a goal.') + '</h1>';
     h += '<div class="side"><div class="wave">';
     if (!r) h += '<div class="wl"><b>no wave yet</b><span class="mute">waiting for the lead to dispatch members</span></div>' + bar(w.c, mqSplit.matches ? 32 : 26);
     else {
-      var cls = w.running ? 'st-run' : (w.c.failed ? 'st-fail' : 'st-done');
-      var lab = w.running ? '◉ wave running' : (w.c.failed ? '✕ wave ended' : '✓ wave done');
-      h += '<div class="wl"><b class="' + cls + '">' + lab + '</b><span>' + (w.c.ok + w.c.failed) + '/' + w.n + ' finished</span><span class="mute">' + (w.running ? 'elapsed ' : 'took ') + tEl(r.startedAt, r.endedAt) + '</span>' + (w.running ? '' : '<span class="mute">ended ' + tAgo(r.endedAt) + '</span>') + '</div>';
+      var cls = w.running ? 'st-run' : (w.c.failed ? 'st-fail' : w.c.blocked ? 'st-warn' : 'st-done');
+      var lab = w.running ? '◉ wave running' : (w.c.failed ? '✕ wave ended' : w.c.blocked ? '◐ wave ended · blocked' : '✓ wave done');
+      h += '<div class="wl"><b class="' + cls + '">' + lab + '</b><span>' + w.c.ok + '/' + w.n + ' done</span><span class="mute">' + (w.running ? 'elapsed ' : 'took ') + tEl(r.startedAt, r.endedAt) + '</span>' + (w.running ? '' : '<span class="mute">ended ' + tAgo(r.endedAt) + '</span>') + '</div>';
       h += bar(w.c, mqSplit.matches ? 32 : 26) + legend(w.c);
     }
     h += '</div>';
     h += '<dl class="totals">' +
-      '<div><dt>members</dt><dd>' + st.members.length + '</dd></div>' +
-      '<div><dt>working</dt><dd>' + working + '<small>/' + esc(num(st.concurrency) || '–') + '</small></dd></div>' +
+      '<div><dt>' + (st.members.length === 1 ? 'member' : 'members') + '</dt><dd>' + st.members.length + '</dd></div>' +
+      (needy ? '<div><dt class="st-warn">needs you</dt><dd class="st-warn">⚠ ' + needy + '</dd></div>' : '<div><dt>working</dt><dd>' + working + '</dd></div>') +
       '<div><dt>messages</dt><dd>' + kfmt(st.head) + '</dd></div>' +
-      '<div><dt>tokens</dt><dd title="' + num(tok.input) + ' in · ' + num(tok.output) + ' out">' + kfmt(num(tok.input) + num(tok.output)) + '<small class="io"> ↓' + kfmt(tok.input) + ' ↑' + kfmt(tok.output) + '</small></dd></div>' +
+      '<div><dt>tokens</dt><dd title="' + num(tok.input) + ' in · ' + num(tok.output) + ' out">' + SwarmUI.tokens(tok) + (num(tok.input) + num(tok.output) ? '<small class="io"> ↓' + kfmt(tok.input) + ' ↑' + kfmt(tok.output) + '</small>' : '') + '</dd></div>' +
       '</dl></div>';
     return h;
   });
@@ -593,8 +597,9 @@ function renderMast() {
 
 /* ---------- roster ---------- */
 function memLine(m) {
-  var h = '';
-  if (m.status === 'working') h += '<span class="ln act">▸ ' + esc(m.activity && m.activity.text || 'working') + ' · ' + tEl(m.startedAt) + '</span>';
+  var h = '', si = SwarmUI.info(m);
+  if (si.tone === 'warn' || si.state === 'waiting') h += '<span class="ln ' + (si.tone === 'warn' ? 'warn' : 'act') + '">' + esc(si.glyph + ' ' + (si.detail || si.label)) + '</span>';
+  else if (m.status === 'working') h += '<span class="ln act">▸ ' + esc(m.activity && m.activity.text || 'working') + ' · ' + tEl(m.startedAt) + '</span>';
   if (m.task) h += '<span class="ln tk">' + esc(m.task) + '</span>';
   if (m.summary) h += '<span class="ln res">' + esc(m.summary) + '</span>';
   var tk = num(m.tokens && m.tokens.input) + num(m.tokens && m.tokens.output);
@@ -609,9 +614,9 @@ function renderRoster() {
     if (!ms.length) return h + '<div class="empty-note"><b>○ no members yet</b><br>When the lead runs a wave, each member appears here with its task and live activity.</div>';
     h += '<ol>';
     ms.forEach(function (m) {
-      var st = m.status in G ? m.status : 'idle';
-      h += '<li><button class="mem s-' + st + (S.sel === m.name ? ' sel' : '') + '" data-sel="' + esc(m.name) + '"' + (S.sel === m.name ? ' aria-current="true"' : '') + ' aria-label="' + esc(m.name + ', ' + (m.role || '') + ', ' + st) + '">' +
-        '<span class="g" aria-hidden="true">' + G[st] + '</span><span class="nm">' + esc(m.name) + '</span><span class="role">' + esc(m.role || '') + '</span>' + memLine(m) + '</button></li>';
+      var st = m.status in G ? m.status : 'idle', si = SwarmUI.info(m), cls = si.tone === 'warn' ? 'warn' : si.state === 'waiting' ? 'info' : st;
+      h += '<li><button class="mem s-' + cls + (S.sel === m.name ? ' sel' : '') + '" data-sel="' + esc(m.name) + '"' + (S.sel === m.name ? ' aria-current="true"' : '') + ' aria-label="' + esc(m.name + ', ' + (m.role || '') + ', ' + st) + '">' +
+        '<span class="g" aria-hidden="true">' + (cls === st ? G[st] : si.glyph) + '</span><span class="nm">' + esc(m.name) + (si.unread ? '<span class="unr" title="unread board posts">✉' + si.unread + '</span>' : '') + '</span><span class="role">' + esc(m.role || '') + (cls !== st ? ' · ' + esc(si.label) : '') + '</span>' + memLine(m) + '</button></li>';
     });
     return h + '</ol>';
   });
@@ -712,9 +717,11 @@ function renderHive() {
         rot = ' transform="rotate(' + (left ? deg + 180 : deg).toFixed(1) + ' ' + lx.toFixed(1) + ' ' + ly.toFixed(1) + ')"';
       }
       var nm = m.name.length > maxc ? m.name.slice(0, maxc - 1) + '…' : m.name;
-      svg += '<g class="hn s-' + st2 + '" data-open="' + esc(m.name) + '" tabindex="0" role="button" aria-label="' + esc('Open ' + m.name + ' (' + st2 + ')') + '"><title>' + esc(m.name + ' · ' + (m.role || '') + ' · ' + st2) + '</title>' +
+      var hsi = SwarmUI.info(m), hw = hsi.tone === 'warn';
+      svg += '<g class="hn s-' + st2 + (hw ? ' s-warn' : '') + '" data-open="' + esc(m.name) + '" tabindex="0" role="button" aria-label="' + esc('Open ' + m.name + ' (' + st2 + ')') + '"><title>' + esc(m.name + ' · ' + (m.role || '') + ' · ' + st2) + '</title>' +
         '<circle class="hit" cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + (r + 14) + '"/>' +
         (st2 === 'working' ? '<circle class="ring" cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + r + '"/>' : '') +
+        (hw ? '<text x="' + (p.x + r + 2).toFixed(1) + '" y="' + (p.y - r - 1).toFixed(1) + '" font-size="12" fill="var(--warn)" font-weight="700">⚠</text>' : '') +
         '<circle class="dot" cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + r + '"/>' +
         '<text x="' + lx.toFixed(1) + '" y="' + (ly + dy).toFixed(1) + '" text-anchor="' + anchor + '" font-size="' + fs + '"' + rot + '>' + esc(nm) + '</text></g>';
     });

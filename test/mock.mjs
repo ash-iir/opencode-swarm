@@ -76,8 +76,25 @@ export function makeContext(directory, { options = {}, behaviour } = {}) {
   let seq = 0
   const busy = new Set()
 
+  const rpc = { definitions: [], handlers: new Map(), emitted: [] }
   const ctx = {
     options,
+    rpc: {
+      async register(definition, handlers) {
+        rpc.definitions.push(definition)
+        rpc.handlers.set(definition.id, handlers)
+        return {
+          events: {
+            async emit(name, data) {
+              rpc.emitted.push({ type: `rpc.${definition.id}.${name}`, data })
+            },
+          },
+          async dispose() {
+            rpc.handlers.delete(definition.id)
+          },
+        }
+      },
+    },
     location: { directory },
     agent: {
       async transform(fn) {
@@ -193,7 +210,7 @@ export function makeContext(directory, { options = {}, behaviour } = {}) {
       },
     },
   }
-  return { ctx, agents, tools, commands, sessions, log, bus }
+  return { ctx, agents, tools, commands, sessions, log, bus, rpc }
 }
 
 export async function call(tools, name, input, context) {

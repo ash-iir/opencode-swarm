@@ -8,7 +8,10 @@
     "noImplicitAny": false,
     "noEmit": true,
     "skipLibCheck": true,
+    "jsx": "preserve",
+    "jsxImportSource": "@opentui/solid",
+    "lib": ["es2022", "dom"],
     "types": ["node"]
   },
-  "files": ["index.ts"]
+  "files": ["index.ts", "rpc.ts", "tui.tsx", "tui-view.ts", "runtime-modules.d.ts"]
 }
