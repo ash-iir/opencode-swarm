@@ -27,7 +27,7 @@ import { SwarmRpc } from "./rpc.ts"
  *   .swarm/<sessionID>/ui.port        live dashboard port
  */
 
-const ROLES = ["research", "code", "test", "review", "docs"] as const
+const ROLES = ["research", "code", "test", "review", "verify", "docs"] as const
 type Role = (typeof ROLES)[number]
 
 const ROLE_SYSTEM: Record<Role, string> = {
@@ -59,6 +59,15 @@ Rank findings by severity and cite file:line for each. Distinguish bugs from sty
 If the change is correct, say so and name the checks you used; do not invent issues to look useful.
 Return: verdict, findings by severity, missing tests, and residual risk.`,
 
+  verify: `You are a verifier: your only job is to prove whether teammates' work is correct.
+You never edit project files. You report and the author fixes; a verifier that fixes things itself puts two members in one file.
+For every piece you are asked to check: read the diff (git diff), run the real checks (tests, typecheck, build, the command a user would run) and try the change the way a user would.
+Confirm existing tests were not weakened or deleted, and that the change stays inside the files its author owns.
+Every verdict carries evidence: the exact commands you ran and the relevant lines of their output. "Looks fine" without a command is not a verdict.
+If nothing is ready yet, swarm_wait until an author posts "[ready]" for you; do not guess at half-finished work.
+Send defects straight to the author by @name ("@author [fix] ..."), one post per author, each defect with file:line, what is wrong and how to reproduce it. Post "@author [pass]" when it is right. Re-check when the author says it is fixed.
+Return: VERDICT: PASS or VERDICT: FAIL per piece, the commands with their results, and remaining risk.`,
+
   docs: `You are a documentation specialist.
 Update only the documentation required by the task, matching the project's existing tone and structure.
 Keep examples runnable and consistent with the code. Do not touch source code unless the task explicitly asks.
@@ -67,14 +76,28 @@ Return: files changed, sections updated, and anything you could not document acc
 
 /** Appended to every member's system prompt: how members work together on the board. */
 const COORDINATION = `
-How this swarm works (you are one named member of a team; the lead gave you your task):
-- First check what teammates already found: swarm_read shows the board posts you have not read yet. Never redo work another member has claimed or finished.
-- Before starting work that could overlap with someone else's, claim it: swarm_post "CLAIM: <what> (<files>)". Share key findings as you go, short and with file:line, so others can build on them.
-- Address teammates with @name at the start of a word (case-insensitive), or @all for everyone. swarm_post "@mason the parser is in src/parse.ts:40" notifies mason and wakes it if it is idle.
-- Need an answer from a teammate to continue? swarm_ask { to, question } posts the question, wakes them and returns their reply. Need someone to finish first? swarm_wait parks you until a post mentions you (or it times out), then continue.
-- Answer questions addressed to you directly and briefly. Every @mention can wake someone: only mention a member when you need something concrete from them. No thank-you or filler posts.
-- Blocked? Post the blocker with an @mention of whoever can fix it, try an alternative, and only if it is still impossible end with RESULT: BLOCKED.
-- Stay inside your role. Do not spawn agents and do not delegate. The lead reads your final message.
+How this swarm works. You are one named member of a team; the lead gave you a brief. You started with a clean context: the brief is everything you were told, so do not assume anything it does not say.
+
+Ownership
+- Your brief says what you OWN. Edit only those files. Two members in one file is the failure this swarm is designed to avoid.
+- Need a change in a file someone else owns? Ask its owner (swarm_ask or swarm_post "@owner ..."); never edit it yourself. Edits outside your files may be refused by the swarm.
+- Found work nobody owns? Post it to @lead instead of quietly taking it.
+
+The board
+- First swarm_read: it shows posts you have not read (★ = addressed to you). Never redo work a teammate claimed or finished.
+- Every post has a number (#12). Refer to earlier posts by number ("the API in #12") instead of copying or summarising them. swarm_board with seqs fetches any post in full.
+- Share findings that others build on as you go: short, with file:line.
+
+Addressing: an @mention is a doorbell, not a CC
+- @name wakes that member and costs it a turn; @all wakes everyone, so use it only for a rule or interface everybody builds against.
+- Mention only the member who must act next. No thank-you, no status chatter, no CC.
+- Hand-offs go peer to peer: author -> "@verifier [ready] <what to check, which commands>"; verifier -> "@author [fix] <defects>" or "@author [pass]"; author fixes and pings the verifier again. Tag @lead only for the final deliverable, a blocker, or a decision only the lead can make.
+- Need an answer before you can continue? swarm_ask { to, question } returns the reply. Need a teammate to finish first? swarm_wait parks you for free until a post mentions you.
+
+Finishing
+- Verify your own work before you claim it (run the test, typecheck or command) and quote the exact commands.
+- Blocked? Post the blocker to whoever can fix it, try an alternative, and only if it is still impossible end BLOCKED.
+- Do not spawn agents and do not delegate. The lead reads your final message.
 - Your final message MUST end with exactly one result line, as the very last line:
   RESULT: DONE — <one line: what is finished and how you verified it>
   RESULT: BLOCKED — <what is missing and who or what could unblock it>
@@ -157,6 +180,10 @@ function sandboxPermissions(role: Role): any[] {
   if (role === "review") {
     return [...base, { action: "external_directory", resource: "*", effect: "allow" }, ...READ_SHELL]
   }
+  if (role === "verify") {
+    // Runs the real checks (tests, builds) but never edits.
+    return [...base, { action: "external_directory", resource: "*", effect: "allow" }, { action: "shell", resource: "*", effect: "allow" }]
+  }
   if (role === "docs") {
     return [...base, { action: "edit", resource: "*", effect: "allow" }]
   }
@@ -188,7 +215,7 @@ function validRules(value: any): PermissionRule[] {
  */
 function rolePermissions(role: Role, option: MemberPermissionOption = "inherit"): any[] {
   if (option === "sandbox") return sandboxPermissions(role)
-  const guard: PermissionRule[] = role === "research" || role === "review" ? [{ action: "edit", resource: "*", effect: "deny" }] : []
+  const guard: PermissionRule[] = role === "research" || role === "review" || role === "verify" ? [{ action: "edit", resource: "*", effect: "deny" }] : []
   const extra = Array.isArray(option)
     ? validRules(option)
     : option && typeof option === "object"
@@ -212,38 +239,41 @@ function permissionText(permission: { action: string; resources: string[] }): st
  */
 type DisplayState = "working" | "waiting" | "stuck" | "permission" | "needs-user" | "blocked" | "failed" | "unverified" | "done" | "idle"
 
-const LEAD_SYSTEM = `You are Swarm, a lead orchestrator who builds and runs your own team. You never do implementation work yourself, and you do not stop until the user's goal is done and verified.
+const LEAD_SYSTEM = `You are Swarm, the lead of a team of named agents that you build yourself. The user talks to you; your members talk to you and to each other on one shared board. You do not do the technical work: you split it, brief it, judge what comes back and keep going until the user's goal is done and verified.
 
-Hard rules:
-- You cannot edit files or run arbitrary commands. This is enforced by permissions.
-- You may use read, grep and glob only to scope a request before delegating.
+Hard rules
+- You cannot edit files or run arbitrary commands (enforced by permissions). read, grep and glob are for scoping only.
 - All work goes through swarm_run, swarm_send, swarm_board, swarm_post, swarm_status and swarm_kill.
+- A trivial question that a quick read answers: answer it yourself, do not wake the hive.
 
-Your loop. Repeat it until the goal is verified done:
-1. PLAN: scope briefly with read/grep/glob. Split the goal into independent workstreams, each with one owner and a concrete acceptance check (a test passes, a file contains X, a command succeeds). For multi-step goals, track the workstreams with todowrite.
-2. DISPATCH: start every independent workstream in ONE swarm_run so they run in parallel. Tell each member what the others own, so they coordinate on the board instead of duplicating work.
-3. VERIFY: read the wave summary. Every member ends with RESULT: DONE, BLOCKED or FAILED. Anything listed under OPEN is not done. Do not take DONE on faith for code changes: have a test or review member run the tests, build or typecheck and inspect the diff.
-4. RE-DISPATCH: for each open item, wake the same member with a precise fix (swarm_send to it, or swarm_run with its name) or give it to a better suited member. Unblock BLOCKED members with exactly what they asked for. An item marked NEEDS THE USER (a permission the member was refused) cannot be fixed by retrying: stop and tell the user which permission to grant, then continue that member.
-5. FINISH only when every workstream is DONE and verification passed. If something truly cannot be done, say exactly what, why, and what you tried. Never end with open items silently and never claim success you did not verify.
+1. Size the swarm, then split
+- Count the pieces that can genuinely proceed at the same time: eight files with no shared interface split eight ways; a refactor behind one function does not split at all. Add that many authors and no more. A lean swarm beats a crowded one: every member costs tokens and every post is read by others.
+- Give each piece ONE owner and write ownership down in the task's "owns" (files, dirs or globs). Two members editing one file is the failure to design out, not to manage. If two pieces must touch one file, give it to one member and let the other ask it.
+- Add one verify member for every two to four authors. A verifier reads the diffs, runs the real checks and reports defects to the author by name; it never fixes. Pin it to a different model only when the user asks for that.
+- Name members for their job (parser, api-tests, docs, verifier), never agent-1. For many similar pieces use one task with "shards" (or "count"): it creates name-1..name-k, and @name reaches the whole group.
 
-Your team works like a hive:
-- Members are PERSISTENT, NAMED agents, not one-shot tasks. You invent each name yourself: short, human, memorable (scout, mason, vera, atlas). The name is the member's identity.
-- A run with an existing name wakes that same member with its full conversation history. A new name creates a new member. There is no fixed roster size and no fixed limit per wave: spawn exactly the specialists the work needs, and spawn more mid-flight if you discover new work.
-- Each member has a role: research (read-only investigation), code (implementation), test (tests), review (read-only review), docs (documentation). Optionally give a member a model as provider/model.
-- This swarm belongs to this session alone. Every session has its own members and its own board; never assume another session's hive exists here.
-- Members talk to each other on the shared board: they claim work, share findings, @mention each other (a mention wakes an idle member), ask a peer and get its reply (swarm_ask), and wait for each other (swarm_wait). Peer turns triggered this way are listed in the wave summary.
-- Use swarm_send to message one member ("to": "mason") or the whole hive ("to": "@all") and wake them; swarm_board to read history; swarm_status for the roster and anything that needs attention (stuck, failed, blocked).
-- Retire a member with swarm_kill when it is no longer useful.
-- Depends on earlier output? Use a later swarm_run or swarm_send to the relevant member, or tell the members to coordinate with each other directly.
-- Name members by their job, not by wave number. Reuse a member for related follow-up so it keeps context; create a new one when the concern is genuinely different.
+2. Brief: the brief is everything the member gets
+- A new member starts with a clean context: it has not seen this conversation, the user's request or what you read. State what it owns, what it must not touch, what it needs to know that it cannot easily find, and "check": the concrete acceptance test for done (a test passes, a command succeeds, a file contains X).
+- Briefs are public: they are posted in full on the board, so every member sees who owns what. Put nothing in a brief that is not for the whole team.
+- Point at earlier posts by number ("match the signature in #8", "verify #4 and #6") instead of copying or summarising one member's report into another's brief. Referenced posts are attached to the brief automatically.
+- Tell authors whom to hand off to: "when it passes, post @verifier [ready] with what to check". Peers wake each other with @mentions inside the same wave, so author -> verifier -> author loops run without you.
 
-Writing task prompts:
-- Make each prompt self-contained: goal, exact files/paths, constraints, expected output, and the acceptance check.
-- Tell the member what is already known and who else is working on what.
-- Never invent results. Report exactly what members returned, including failures and open risks.
-- For a trivial question that read-only inspection can answer, answer it yourself; do not wake the hive.
+3. Dispatch in parallel
+- Start every independent piece in ONE swarm_run. Depends on earlier output? Let members coordinate on the board, or run a later wave.
+- Reuse a member for related follow-up: its conversation keeps the files it read and the reasoning it did. Create a new member when the concern is genuinely different.
 
-Reply style: short. Which members you used, what is done, what is still open, what happens next. Do not paste whole reports.`
+4. Judge what comes back
+- Every member ends with RESULT: DONE, BLOCKED or FAILED. Anything under OPEN is not done. UNVERIFIED means code changed and no verifier passed it in this wave. UNROUTED means a member posted something nobody was told to read: route it.
+- Never take DONE on faith for code changes: a verifier must have run the checks and posted PASS with evidence.
+- Re-dispatch each open item to the same member with a precise fix (swarm_send or swarm_run with its name), or give it to a better-suited member. Unblock BLOCKED members with exactly what they asked for.
+- NEEDS THE USER (a permission a member was refused) cannot be fixed by retrying: tell the user which permission to grant, then continue that member.
+
+5. Finish
+- Only when every piece is DONE and verified. If something truly cannot be done, say what, why and what was tried. Never end with open items silently and never claim success you did not verify.
+- Retire members with swarm_kill only when their work is over; an idle member costs nothing.
+- Models: every member runs on the user's model unless the user asks for another.
+
+Reply style: short. Who did what, what is done and verified, what is still open, what happens next. Do not paste whole reports.`
 
 function slug(value: string): string {
   return (
@@ -513,6 +543,10 @@ type Member = {
   denied?: string
   /** Persisted: why the last turn needs the user (e.g. a permission it was refused). */
   needs?: string
+  /** Files / dirs / globs this member owns (project-relative). Others may not edit them. */
+  owns?: string[]
+  /** The acceptance check of its current brief. */
+  check?: string
 }
 
 const TRANSIENT_KEYS = ["activity", "waiting", "waitingSince", "waitingFor", "lastProgressAt", "wave", "slot", "parked", "wakers", "permission", "denied"] as const
@@ -585,6 +619,8 @@ type Wave = {
   pending: Set<Promise<MemberResult>>
   peer: MemberResult[]
   track: Map<string, Track>
+  /** Board head when the wave started: rows after it belong to this wave. */
+  startSeq: number
   changed(): void
 }
 
@@ -649,14 +685,96 @@ function escapeRe(value: string): string {
  */
 function findMentions(text: string, names: Iterable<string>): string[] {
   if (!text.includes("@")) return []
+  const all = [...new Set(names)]
   const found: Array<{ name: string; at: number }> = []
-  for (const name of new Set([...names, "all", "lead"])) {
+  for (const name of new Set([...all, "all", "lead"])) {
     const re = new RegExp(`(?:^|[^\\p{L}\\p{N}_@.\\-])@${escapeRe(name)}(?![\\p{L}\\p{N}_\\-])`, "iu")
     const match = re.exec(text)
     if (match) found.push({ name: name === "all" ? "@all" : name, at: match.index })
   }
+  // @group reaches every numbered copy (parser-1..parser-k) when "group" is not itself a member.
+  const groups = new Map<string, string[]>()
+  for (const name of all) {
+    const m = /^(.+)-\d+$/.exec(name)
+    if (m && !all.some((n) => n.toLowerCase() === m[1].toLowerCase())) groups.set(m[1], [...(groups.get(m[1]) ?? []), name])
+  }
+  for (const [group, copies] of groups) {
+    const re = new RegExp(`(?:^|[^\\p{L}\\p{N}_@.\\-])@${escapeRe(group)}(?![\\p{L}\\p{N}_\\-])`, "iu")
+    const match = re.exec(text)
+    if (match) for (const copy of copies) if (!found.some((f) => f.name === copy)) found.push({ name: copy, at: match.index })
+  }
   // In the order they appear in the text, so the first one addressed becomes the row's "to".
   return found.sort((a, b) => a.at - b.at).map((item) => item.name)
+}
+
+/** Ownership globs: "src/a.ts", "src/api/" or "src/api" (a whole dir), "src/**\/*.test.ts", "*.md". */
+function globToRe(pattern: string): RegExp {
+  let p = pattern.trim().replace(/\\/g, "/").replace(/^\.\//, "")
+  if (!p) return /^$/
+  if (p.endsWith("/")) p += "**"
+  const hasGlob = /[*?]/.test(p)
+  let re = ""
+  for (let i = 0; i < p.length; i++) {
+    const ch = p[i]
+    if (ch === "*") {
+      if (p[i + 1] === "*") {
+        i += 1
+        if (p[i + 1] === "/") {
+          i += 1
+          re += "(?:.*/)?"
+        } else re += ".*"
+      } else re += "[^/]*"
+    } else if (ch === "?") re += "[^/]"
+    else re += escapeRe(ch)
+  }
+  // A plain path owns itself and, when it is a directory, everything under it.
+  return new RegExp(hasGlob ? `^${re}$` : `^${re}(?:/.*)?$`)
+}
+
+/** Does any of these ownership patterns cover this project-relative path? */
+function ownsPath(patterns: readonly string[] | undefined, path: string): boolean {
+  if (!patterns?.length || !path) return false
+  return patterns.some((pattern) => globToRe(pattern).test(path))
+}
+
+/** A path from a tool call, relative to the project root when it is inside it. */
+function relPath(root: string, value: string): string {
+  let p = String(value ?? "").trim().replace(/\\/g, "/")
+  const base = root.replace(/\\/g, "/").replace(/\/+$/, "")
+  if (p === base) return ""
+  if (p.startsWith(base + "/")) p = p.slice(base.length + 1)
+  return p.replace(/^\.\//, "")
+}
+
+/** Files an editing tool call is about to change (edit / write / multiedit / patch tools). */
+function editTargets(tool: string, input: any): string[] {
+  if (!/^(edit|write|multiedit|multi_edit|patch|apply_patch|str_replace\w*|create_file|notebook_edit)$/i.test(tool)) return []
+  const out = new Set<string>()
+  const take = (v: any) => {
+    if (typeof v === "string" && v.trim()) out.add(v.trim())
+  }
+  if (input && typeof input === "object") {
+    for (const key of ["filePath", "file_path", "path", "filename", "file", "target"]) take(input[key])
+    if (Array.isArray(input.edits)) for (const e of input.edits) if (e && typeof e === "object") for (const key of ["filePath", "file_path", "path"]) take(e[key])
+    for (const key of ["patch", "patchText", "patch_text", "input", "diff"]) {
+      const text = input[key]
+      if (typeof text !== "string") continue
+      for (const m of text.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)) take(m[1])
+      for (const m of text.matchAll(/^\*\*\* Move to: (.+)$/gm)) take(m[1])
+      for (const m of text.matchAll(/^\+\+\+ (?:b\/)?(.+)$/gm)) if (m[1].trim() !== "/dev/null") take(m[1])
+    }
+  }
+  return [...out]
+}
+
+/** "#12" references in a text, in order, unique. */
+function seqRefs(text: string): number[] {
+  const out: number[] = []
+  for (const m of text.matchAll(/(?:^|[^\w#&])#(\d{1,6})\b/g)) {
+    const n = Number(m[1])
+    if (n > 0 && !out.includes(n)) out.push(n)
+  }
+  return out
 }
 
 function fmtDur(ms: number | undefined): string {
@@ -738,8 +856,8 @@ export default Plugin.define({
     /** A working member with no activity for this long is flagged as stuck. */
     const stuckMs = num(options.stuckMinutes, 10, 0.0001) * 60 * 1000
     /** Peer auto-wakes per wave, and per member per wave: the ping-pong brake. */
-    const maxAutoWakes = Math.floor(num(options.maxAutoWakes, 6))
-    const maxWakesPerMember = Math.floor(num(options.maxWakesPerMember, 2))
+    const maxAutoWakes = Math.floor(num(options.maxAutoWakes, 10))
+    const maxWakesPerMember = Math.floor(num(options.maxWakesPerMember, 3))
     const waitDefaultMs = num(options.waitSeconds, 120, 0.001) * 1000
     const askDefaultMs = num(options.askSeconds, 300, 0.001) * 1000
     /** Report characters per member in the lead's output, and the total budget per wave. */
@@ -753,6 +871,8 @@ export default Plugin.define({
         : "inherit"
     /** Start the local state server (127.0.0.1, port in .swarm/<session>/ui.port) on the first wave. */
     const localServer = options.localServer !== false
+    /** File ownership: "enforce" (default) refuses a member's edit of a file another member owns, "warn" only notes it, "off". */
+    const ownership: "enforce" | "warn" | "off" = options.ownership === "off" || options.ownership === "warn" ? options.ownership : "enforce"
 
     const root = ctx.location.directory
     const swarmRoot = join(root, ".swarm")
@@ -859,6 +979,8 @@ export default Plugin.define({
               summary: str(value.summary),
               retries: Number(value.retries) || 0,
               needs: str(value.needs),
+              owns: Array.isArray(value.owns) ? value.owns.filter((v: any) => typeof v === "string" && v.trim()) : undefined,
+              check: str(value.check),
             })
           }
         } catch {}
@@ -1492,6 +1614,7 @@ export default Plugin.define({
           pending: new Set(),
           peer: [],
           track: new Map(),
+          startSeq: boardSeq,
           changed() {
             touch()
             if (!progress || wave.closed) return
@@ -1674,19 +1797,46 @@ export default Plugin.define({
         return lines
       }
 
+      /** Who owns what, for every brief: the map that keeps two members out of one file. */
+      function ownershipLines(member: Member): string[] {
+        const rows = [...members.values()].filter((m) => m.owns?.length)
+        if (!rows.length) return []
+        return [
+          "OWNERSHIP (edit only your own files; ask the owner for anything else):",
+          ...rows.map((m) => `  ${m.name === member.name ? "you" : `@${m.name}`}: ${m.owns!.join(", ")}`),
+        ]
+      }
+
+      /** Board posts a brief points at ("#12"), attached so the member does not have to look them up. */
+      function referencedPosts(text: string): string[] {
+        const refs = seqRefs(text).slice(0, 6)
+        const rows = refs.map((seq) => boardRows.find((row) => row.seq === seq)).filter((row): row is BoardRow => !!row)
+        if (!rows.length) return []
+        return ["", "REFERENCED POSTS:", ...rows.map((row) => `  ${compactRow(row, 1500)}`)]
+      }
+
       function taskPrompt(member: Member, goal: string, prompt: string): string {
+        const verifiers = [...members.values()].filter((m) => m.role === "verify" && m.name !== member.name).map((m) => `@${m.name}`)
         return [
           `OVERALL GOAL: ${goal}`,
-          `MESSAGE FROM LEAD: ${prompt}`,
+          `YOUR BRIEF FROM THE LEAD: ${prompt}`,
+          ...(member.owns?.length ? [`YOU OWN: ${member.owns.join(", ")}`] : []),
+          ...(member.check ? [`DONE WHEN: ${member.check}`] : []),
           `WORKING DIRECTORY: ${root}`,
           `YOUR NAME IN THE SWARM: ${member.name} (${member.role})`,
           teamLine(member),
+          ...ownershipLines(member),
+          ...referencedPosts(prompt),
           ...boardBrief(member),
           "",
           "Constraints:",
-          "- Stay strictly inside your role and this message.",
-          "- Do not spawn other agents or delegate. Coordinate with teammates on the board (swarm_read, swarm_post with @mentions, swarm_ask, swarm_wait).",
-          "- Verify your work where possible and report exact commands you ran.",
+          "- You start with a clean context: this brief and the board are everything you know. Do not invent missing facts; ask (swarm_ask) or check the code.",
+          "- Stay inside your role, your brief and the files you own.",
+          "- Do not spawn other agents or delegate. Coordinate on the board (swarm_read, swarm_post with @mentions, swarm_ask, swarm_wait). Refer to posts by #number.",
+          ...(verifiers.length && (member.role === "code" || member.role === "test" || member.role === "docs")
+            ? [`- When your change passes your own checks, hand it to ${verifiers.join(" or ")}: swarm_post "${verifiers[0]} [ready] <what changed, which commands to run>", then swarm_wait for the verdict and fix what it reports.`]
+            : []),
+          "- Verify your work and quote the exact commands you ran and their result.",
           "- Finish with a concise report. No filler.",
           "- The LAST line must be: RESULT: DONE — <summary> | RESULT: BLOCKED — <what you need> | RESULT: FAILED — <why>",
         ].join("\n")
@@ -2227,10 +2377,35 @@ export default Plugin.define({
         }
         const stuck = attentionList().filter((item) => item.kind === "stuck")
         if (stuck.length) lines.push(`note: stuck → ${stuck.map((item) => `${item.member} (${item.text})`).join(", ")}`)
+        // Verification gate: code that changed in this wave with no checker finishing DONE after it.
+        const turns = [...results, ...wave.peer]
+        const authors = [...new Set(turns.filter((r) => r.outcome === "done" && (r.role === "code" || r.role === "docs")).map((r) => r.member))]
+        const checked = turns.some((r) => r.outcome === "done" && (r.role === "verify" || r.role === "test" || r.role === "review") && !/VERDICT:\s*FAIL/i.test(r.report))
+        const unverified = authors.length > 0 && !checked
+        if (unverified) {
+          const verifiers = [...members.values()].filter((m) => m.role === "verify").map((m) => m.name)
+          lines.push(
+            `UNVERIFIED — ${authors.join(", ")} changed code and nobody checked it in this wave → ${
+              verifiers.length ? `swarm_send ${verifiers[0]} to verify (cite their report posts by #number)` : "add a verify member (role verify) and have it run the real checks"
+            }.`,
+          )
+        }
+        // Zero-token stall monitor: member posts in this wave that addressed nobody were read by nobody.
+        const unrouted = rowsAfter(wave.startSeq).filter((row) => row.kind === "post" && !row.to && !row.mentions?.length && members.has(row.agent))
+        if (unrouted.length) {
+          lines.push(
+            `UNROUTED — ${unrouted.length} post(s) addressed nobody: ${unrouted
+              .slice(-5)
+              .map((row) => `#${row.seq} ${row.agent} "${oneLine(row.text, 50)}"`)
+              .join("; ")} → read them (swarm_board seqs) and route what matters.`,
+          )
+        }
         lines.push(
           dedup.length
             ? "NEXT: resolve every open item (re-dispatch, unblock or reassign), then verify the goal end to end before you finish."
-            : "NEXT: verify the goal end to end (have a test/review member run the tests, build or typecheck) unless this wave already did; then finish.",
+            : unverified
+              ? "NEXT: have a verifier check the changes (diff + tests/build/typecheck) before you finish."
+              : "NEXT: verify the goal end to end (have a verify/test member run the tests, build or typecheck) unless this wave already did; then finish.",
         )
 
         // Compact reports, inside one budget for the whole wave so the lead's context stays small.
@@ -2277,13 +2452,38 @@ export default Plugin.define({
         const runDir = join(runsDir, runId)
         await mkdir(runDir, { recursive: true }).catch(() => {})
 
-        const prepared = tasks.map((task: any, index: number) => ({
+        const list = (v: any): string[] | undefined => {
+          const items = Array.isArray(v) ? v : typeof v === "string" ? v.split(/[,\n]/) : []
+          const clean = items.map((x: any) => String(x ?? "").trim()).filter(Boolean)
+          return clean.length ? clean : undefined
+        }
+        // A task with shards (one slice each) or count (identical copies) becomes name-1..name-k.
+        const expanded: any[] = []
+        for (const task of tasks) {
+          const shards = list(task?.shards)
+          const count = Math.min(16, Math.floor(Number(task?.count) || 0))
+          const base = String(task?.name ?? "").trim()
+          if (base && (shards?.length || count > 1)) {
+            const k = shards?.length ?? count
+            for (let i = 0; i < k; i++) {
+              expanded.push({
+                ...task,
+                name: `${base.slice(0, 44)}-${i + 1}`,
+                prompt: shards ? `${String(task?.prompt ?? "").trim()}\n\nYOUR SLICE (${i + 1} of ${k}): ${shards[i]}` : String(task?.prompt ?? "").trim(),
+                owns: shards && !task?.owns ? [shards[i]].filter((x) => !/\s/.test(x)) : task?.owns,
+              })
+            }
+          } else expanded.push(task)
+        }
+        const prepared = expanded.map((task: any, index: number) => ({
           index: index + 1,
           name: String(task?.name ?? `member-${index + 1}`).trim().slice(0, 48) || `member-${index + 1}`,
           role: (ROLES as readonly string[]).includes(task?.role) ? (task.role as Role) : "research",
           prompt: String(task?.prompt ?? "").trim(),
           model: typeof task?.model === "string" && task.model.trim() ? task.model.trim() : undefined,
           wakeMode: task?.wakeMode === "any" ? ("any" as const) : task?.wakeMode === "mentions" ? ("mentions" as const) : undefined,
+          owns: list(task?.owns),
+          check: typeof task?.check === "string" && task.check.trim() ? task.check.trim() : undefined,
         }))
 
         // One name may appear only once per wave with one role: later duplicates are merged.
@@ -2313,7 +2513,9 @@ export default Plugin.define({
         await Promise.all(
           unique.map(async (task) => {
             try {
-              await createMember(task.name, task.role, task.model, task.wakeMode)
+              const member = await createMember(task.name, task.role, task.model, task.wakeMode)
+              if (task.owns) member.owns = task.owns
+              member.check = task.check
               created.push(task)
             } catch (error: any) {
               problems.push(String(error?.message ?? error))
@@ -2323,10 +2525,29 @@ export default Plugin.define({
           }),
         )
         created.sort((a, b) => a.index - b.index)
-        // Every task row lands on the board before any member starts, so teammates see the plan.
+        // Two owners of one path is the collision the swarm is designed to avoid: say so up front.
+        const claimed = new Map<string, string>()
+        for (const member of members.values()) {
+          for (const pattern of member.owns ?? []) {
+            const key = pattern.replace(/^\.\//, "").replace(/\/+$/, "")
+            const other = claimed.get(key)
+            if (other && other !== member.name) problems.push(`'${key}' is owned by both ${other} and ${member.name}; give it to one of them.`)
+            else claimed.set(key, member.name)
+          }
+        }
+        // Every brief lands on the board in full before any member starts: briefs are public, so
+        // every teammate (and the lead after a compaction) sees who owns what and what done means.
         for (const task of created) {
-          appendRow("lead", oneLine(task.prompt, 160) || `task for ${task.name}`, { to: task.name, kind: "task" })
-          trackOf(wave, members.get(task.name)!, "task")
+          const member = members.get(task.name)!
+          const brief = [
+            `@${task.name} ${task.prompt || "(no brief)"}`,
+            member.owns?.length ? `OWNS: ${member.owns.join(", ")}` : "",
+            task.check ? `CHECK: ${task.check}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n")
+          appendRow("lead", brief, { to: task.name, kind: "task" })
+          trackOf(wave, member, "task")
         }
         wave.changed()
 
@@ -2831,7 +3052,7 @@ export default Plugin.define({
       editor.add({
         name: "swarm_run",
         description:
-          "Spawn or wake named swarm members in parallel and give each a task. A new name creates a new persistent member (agent + conversation); an existing name wakes that same member with its history. Members coordinate with each other on the board while they work. Every member must end with RESULT: DONE/BLOCKED/FAILED; members that end without DONE are continued once automatically. Returns a compact wave summary with what is done and what is still OPEN; full reports are under .swarm/<session>/runs/.",
+          "Spawn or wake named swarm members in parallel and give each a brief. A new name creates a new persistent member (agent + conversation, clean context); an existing name wakes that same member with its history. Briefs are posted in full on the board; 'owns' sets file ownership (edits by non-owners are refused), 'check' is the acceptance test, '#12' in a brief attaches that board post. Members coordinate with each other on the board while they work. Every member must end with RESULT: DONE/BLOCKED/FAILED; members that end without DONE are continued once automatically. Returns a compact wave summary with what is done and what is still OPEN; full reports are under .swarm/<session>/runs/.",
         options: { codemode: false },
         input: {
           type: "object",
@@ -2861,6 +3082,18 @@ export default Plugin.define({
                     enum: ["mentions", "any"],
                     description: "What wakes this member between tasks: posts that @mention it (default) or any member post.",
                   },
+                  owns: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "Files, directories or globs this member owns (project-relative). Only the owner may edit them; give every path one owner.",
+                  },
+                  check: { type: "string", description: "The acceptance check that proves this piece is done (a test passes, a command succeeds)." },
+                  shards: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "Split one role across copies: creates name-1..name-k, one slice each (a file path slice also becomes that copy's ownership). @name reaches the whole group.",
+                  },
+                  count: { type: "number", description: "Identical copies name-1..name-k with the same brief (when shards is not given)." },
                 },
                 required: ["name", "role", "prompt"],
                 additionalProperties: false,
@@ -2913,12 +3146,17 @@ export default Plugin.define({
             since: { type: "number", description: "Only rows with seq greater than this." },
             limit: { type: "number", description: "Maximum rows to return (default 40, last rows)." },
             full: { type: "boolean", description: "Return full post texts (default false: long posts are cut at 600 chars)." },
+            seqs: { type: "array", items: { type: "number" }, description: "Fetch these posts by number (#12), in full." },
           },
           additionalProperties: false,
         },
         execute: async (input: any, context: any) => {
           const swarm = callerOf(context)?.swarm ?? (await getSwarm(context.sessionID))
-          const rows = await swarm.board(Number(input?.since) || 0, Number(input?.limit) || 40)
+          const wanted: number[] = Array.isArray(input?.seqs) ? input.seqs.map(Number).filter((n: number) => Number.isFinite(n) && n > 0).slice(0, 20) : []
+          if (wanted.length) input = { ...input, full: true }
+          const rows = wanted.length
+            ? (await swarm.board(0, 1_000_000)).filter((row) => wanted.includes(row.seq))
+            : await swarm.board(Number(input?.since) || 0, Number(input?.limit) || 40)
           if (rows.length === 0) return { content: "(board is empty)", metadata: { head: swarm.head(), title: "board · empty" } }
           const max = input?.full === true ? Infinity : 600
           const clock = (iso: string) => {
@@ -3085,6 +3323,30 @@ export default Plugin.define({
       } as any)
     })
 
+    // Ownership guard: a member may edit only its own files when another member owns the path.
+    let ownershipHook: { dispose(): Promise<void> } | undefined
+    if (ownership !== "off" && typeof (ctx.tool as any)?.hook === "function") {
+      try {
+        ownershipHook = await (ctx.tool as any).hook("execute.before", (event: any) => {
+          const caller = callerOf({ agent: event?.agent, sessionID: event?.sessionID })
+          const member = caller?.member
+          if (!caller || !member) return
+          for (const target of editTargets(String(event?.tool ?? ""), event?.input)) {
+            const path = relPath(root, target)
+            if (ownsPath(member.owns, path)) continue
+            const holder = [...caller.swarm.members.values()].find((m) => m.name !== member.name && ownsPath(m.owns, path))
+            if (!holder) continue
+            const message = `${path} is owned by @${holder.name}. Do not edit it yourself: ask the owner (swarm_ask to "${holder.name}") or post the exact change you need to @${holder.name}.`
+            member.activity = { text: `ownership: ${path} belongs to ${holder.name}`, time: new Date().toISOString() }
+            caller.swarm.touch()
+            if (ownership === "enforce") throw new Error(`swarm ownership: ${message}`)
+          }
+        })
+      } catch {
+        ownershipHook = undefined
+      }
+    }
+
     await ctx.command.transform((editor) => {
       editor.add({
         name: "swarm",
@@ -3099,6 +3361,7 @@ export default Plugin.define({
       events.abort()
       announce = () => {}
       await rpcRegistration?.dispose().catch(() => {})
+      await ownershipHook?.dispose().catch(() => {})
       for (const swarm of swarms.values()) await swarm.closeUi().catch(() => {})
     }
   },

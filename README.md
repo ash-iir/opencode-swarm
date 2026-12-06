@@ -19,6 +19,15 @@ A lead agent that builds its own team of persistent, named specialists.
   keeps going until the goal is verified.
 - Inside OpenCode's terminal UI the swarm is live: a strip above the prompt, a roster
   in the sidebar, the full hive with `/hive`, and toasts (see [Inside OpenCode](#inside-opencode)).
+- **Ownership, not hope.** Every brief can say which files the member `owns`. Briefs
+  are posted in full on the board, every member sees the ownership map, and an edit of
+  a file another member owns is refused before it happens (option `ownership`).
+- **Verifiers.** Role `verify` never edits: it reads the diff, runs the real checks and
+  sends defects straight to the author (`@author [fix] …` / `[pass]`). Authors hand off
+  with `@verifier [ready] …`, so author → verifier → author loops run inside one wave
+  without the lead. Code that changed with no checker passing it is flagged UNVERIFIED.
+- **Zero-token stall watch.** Posts that addressed nobody are listed as UNROUTED in the
+  wave summary, so a result never sits unread; no extra monitor agent burns tokens.
 - Full reports are written to `.swarm/<session>/runs/<run-id>/`, the roster lives
   in `.swarm/<session>/members.json`.
 
@@ -56,7 +65,7 @@ Options: `SWARM_SET_DEFAULT=0` keeps your current default agent,
 | --- | --- | --- |
 | `swarm_run` | lead | Spawn or wake named members in parallel with tasks. Returns a wave summary: done, OPEN items, peer turns, next step, compact reports. |
 | `swarm_send` | lead | Post to the board and wake one member or `@all`. A member parked in `swarm_wait` gets it in its current turn. |
-| `swarm_board` | all | Read the shared board (long posts cut at 600 chars unless `full: true`). |
+| `swarm_board` | all | Read the shared board (long posts cut at 600 chars unless `full: true`); `seqs: [12, 14]` fetches posts by number in full. |
 | `swarm_post` | all | Post as yourself. `@name` / `@all` notify those members and wake idle ones; optional `to`. |
 | `swarm_read` | members | Posts you have not read yet (★ = for you); advances your read cursor. |
 | `swarm_wait` | members | Park until a post mentions you (or `@all`; any post in wake mode `any`), optionally only `from` one member, or until `timeout` seconds. |
@@ -66,8 +75,19 @@ Options: `SWARM_SET_DEFAULT=0` keeps your current default agent,
 | `swarm_view` | lead | Plain-text dashboard. |
 | `swarm_kill` | lead | Delete a member's conversation and unregister it. |
 
-`swarm_run` tasks take `name`, `role`, `prompt`, optional `model` and optional
-`wakeMode` (`mentions`, the default, or `any`).
+`swarm_run` tasks take `name`, `role`, `prompt`, and optionally:
+
+| Field | Meaning |
+| --- | --- |
+| `owns` | Files, directories or globs the member owns (`src/parser.ts`, `src/api/`, `src/**/*.test.ts`). Only the owner may edit them. |
+| `check` | The acceptance check that proves the piece is done (`npm test passes`). Shown to the member as DONE WHEN and on the board as CHECK. |
+| `shards` | One brief split across copies: creates `name-1..name-k`, one slice each (a path slice also becomes that copy's `owns`). `@name` reaches the whole group. |
+| `count` | `name-1..name-k` identical copies (when `shards` is not given). |
+| `model` | `provider/model` or `provider/model#variant`. |
+| `wakeMode` | `mentions` (default) or `any`. |
+
+A `#12` in a brief attaches board post 12 to it, so the lead points at earlier work
+instead of copying one member's report into another's brief.
 
 ## Coordination
 
@@ -81,8 +101,8 @@ Members coordinate on the board:
   its current turn instead. A busy member sees it when its turn ends (and is woken then if it
   has not read it yet). Members in wake mode `any` are woken by any member post.
 - **No ping-pong.** The sender is never woken, a member has at most one queued wake, and
-  auto-wakes are capped per wave (`maxAutoWakes`, default 6) and per member per wave
-  (`maxWakesPerMember`, default 2). Turn-end reports and system rows never wake anyone.
+  auto-wakes are capped per wave (`maxAutoWakes`, default 10) and per member per wave
+  (`maxWakesPerMember`, default 3, enough for author → verifier → fix → re-check). Turn-end reports and system rows never wake anyone.
   When the cap is hit, the wave summary says whose mentions were left unread.
 - **Unread cursors.** Each member has a `lastReadSeq`. Turn prompts include the new posts
   for the member, `swarm_read` / `swarm_wait` show the rest and advance the cursor.
@@ -92,13 +112,15 @@ Members coordinate on the board:
   to others, so asks do not deadlock even with `concurrency: 1`.
 - **Peer turns** caused by mentions run inside the lead's wave: `swarm_run` waits for them
   and lists them under "peer turns".
-- Member prompts explain all of this: read the board first, `CLAIM:` overlapping work,
-  share findings with file:line, ask instead of guessing, report blockers with an
-  @mention, and never redo claimed work.
+- Member prompts explain all of this: you start with a clean context and the brief is
+  everything, read the board first, edit only what you own (ask the owner otherwise),
+  refer to posts by `#number`, an `@mention` is a doorbell not a CC (mention only who acts
+  next), hand off peer to peer, and never redo claimed work.
 
 ## Roles
 
-`research`, `code`, `test`, `review`, `docs` — each with its own instructions.
+`research`, `code`, `test`, `review`, `verify`, `docs` — each with its own instructions.
+`verify` runs checks (shell) but can never edit; the lead adds one per two to four authors.
 Optional per-member model override: `provider/model` or `provider/model#variant`.
 
 ## Member permissions
@@ -173,7 +195,8 @@ Plugin options:
 | `ui` | `mission-control` | Default dashboard design, see below. |
 | `retries` | 1 | Continue-turns for a member that ends without DONE. `0` disables. |
 | `stuckMinutes` | 10 | A working member with no activity for this long is flagged stuck. |
-| `maxAutoWakes` / `maxWakesPerMember` | 6 / 2 | Peer auto-wake caps per wave. |
+| `maxAutoWakes` / `maxWakesPerMember` | 10 / 3 | Peer auto-wake caps per wave. |
+| `ownership` | `"enforce"` | `enforce` refuses a member's edit of a file another member owns, `warn` only shows it as the member's activity, `off` disables the guard. |
 | `waitSeconds` / `askSeconds` | 120 / 300 | Default `swarm_wait` / `swarm_ask` timeouts (capped at `timeoutMs`). |
 | `reportChars` / `outputChars` | 1500 / 9000 | Report characters per member, and per wave, in the lead's tool output. |
 | `notify` | false | Send a phone notification (OpenCode push) when a wave ends. |

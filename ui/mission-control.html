@@ -390,7 +390,7 @@ function ago(s){var t=pt(s);if(isNaN(t))return '';var d=Math.max(0,now()-t)/1000
 function tok(n){n=+n||0;if(n<1000)return ''+n;if(n<1e6)return (n/1e3).toFixed(n<1e4?1:0)+'k';return (n/1e6).toFixed(1)+'M'}
 function arr(v){return Array.isArray(v)?v:[]}
 function isFail(t){return /^\s*(failed|error)\b/i.test(t||'')||/\bFAILED:/.test(t||'')}
-function role(r){var m={research:'res',code:'code',test:'test',review:'rev',docs:'docs'};r=String(r||'');return esc(m[r]||r.slice(0,6)||'—')}
+function role(r){var m={research:'res',code:'code',test:'test',review:'rev',verify:'ver',docs:'docs'};r=String(r||'');return esc(m[r]||r.slice(0,6)||'—')}
 function set(id,html){if(cache[id]===html)return false;cache[id]=html;$(id).innerHTML=html;return true}
 function txt(id,t){var e=$(id);if(e.textContent!==t)e.textContent=t}
 function hl(text,q){

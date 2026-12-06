@@ -9,7 +9,7 @@
 :root{
   --bg:#f3eee3;--panel:#fffcf6;--panel2:#f6f0e4;--ink:#1d1912;--muted:#574e40;--faint:#8a7f6c;--line:#ddd3bf;
   --lead:#1d1912;--leadtext:#fffcf6;--ontext:#ffffff;--fail:#b3261e;--failbg:#fbe9e7;--ok:#2b6e2f;--warn:#8a5300;
-  --r-research:#3557c8;--r-code:#237a4b;--r-test:#9c5600;--r-review:#8b3fa6;--r-docs:#0d7480;--r-other:#6b6255;
+  --r-research:#3557c8;--r-code:#237a4b;--r-test:#9c5600;--r-review:#8b3fa6;--r-verify:#a3560b;--r-docs:#0d7480;--r-other:#6b6255;
   --grid:rgba(110,90,50,.20);--mark:#ffe08a;
   --shadow:0 8px 28px rgba(60,45,20,.16),0 1px 3px rgba(60,45,20,.14);
   --radius:16px;--font:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
@@ -19,7 +19,7 @@
 @media (prefers-color-scheme:dark){:root{
   --bg:#15120e;--panel:#221e18;--panel2:#2b261e;--ink:#f3ecdf;--muted:#c4b9a5;--faint:#948a78;--line:#3c352a;
   --lead:#f3ecdf;--leadtext:#15120e;--ontext:#15120e;--fail:#ff8a80;--failbg:#3b1d1a;--ok:#8fd694;--warn:#f0b45b;
-  --r-research:#93a9ff;--r-code:#72d39b;--r-test:#f0b45b;--r-review:#d69ef2;--r-docs:#62d2db;--r-other:#b3a892;
+  --r-research:#93a9ff;--r-code:#72d39b;--r-test:#f0b45b;--r-review:#d69ef2;--r-verify:#f5b062;--r-docs:#62d2db;--r-other:#b3a892;
   --grid:rgba(240,220,180,.10);--mark:#6b5410;
   --shadow:0 8px 28px rgba(0,0,0,.5),0 1px 3px rgba(0,0,0,.4);
 }}
@@ -254,7 +254,7 @@ mark{background:var(--mark);color:inherit;border-radius:3px}
 (function(){
 'use strict';
 var $=function(id){return document.getElementById(id)};
-var ROLES=['research','code','test','review','docs'];
+var ROLES=['research','code','test','review','verify','docs'];
 var RMq=matchMedia('(prefers-reduced-motion: reduce)');var reduced=RMq.matches;
 var DESK=matchMedia('(min-width: 900px)');
 var DARK=matchMedia('(prefers-color-scheme: dark)');

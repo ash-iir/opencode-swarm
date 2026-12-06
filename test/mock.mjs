@@ -77,6 +77,7 @@ export function makeContext(directory, { options = {}, behaviour } = {}) {
   const busy = new Set()
 
   const rpc = { definitions: [], handlers: new Map(), emitted: [] }
+  const hooks = []
   const ctx = {
     options,
     rpc: {
@@ -118,6 +119,15 @@ export function makeContext(directory, { options = {}, behaviour } = {}) {
       async transform(fn) {
         fn({ add: (tool) => tools.set(tool.name, tool) })
         return { async dispose() {} }
+      },
+      async hook(name, callback) {
+        const entry = { name, callback }
+        hooks.push(entry)
+        return {
+          async dispose() {
+            hooks.splice(hooks.indexOf(entry), 1)
+          },
+        }
       },
     },
     command: {
@@ -210,7 +220,11 @@ export function makeContext(directory, { options = {}, behaviour } = {}) {
       },
     },
   }
-  return { ctx, agents, tools, commands, sessions, log, bus, rpc }
+  /** Runs the registered tool hooks like OpenCode does before a tool call; resolves or throws. */
+  async function beforeTool(event) {
+    for (const entry of hooks) if (entry.name === "execute.before") await entry.callback(event)
+  }
+  return { ctx, agents, tools, commands, sessions, log, bus, rpc, beforeTool }
 }
 
 export async function call(tools, name, input, context) {

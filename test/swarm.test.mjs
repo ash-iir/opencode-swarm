@@ -394,7 +394,7 @@ test("member → member: an @mention wakes an idle peer, never the sender", asyn
   const env = await boot(dir, {
     behaviour: (sid, text, session) => {
       const name = who(session)
-      if (name === "scout" && text.includes("MESSAGE FROM LEAD: map it")) {
+      if (name === "scout" && text.includes("YOUR BRIEF FROM THE LEAD: map it")) {
         return {
           during: async (me) => {
             notes.push((await call(env.tools, "swarm_post", { text: "@vera please double-check src/a.ts:10 @scout (self)" }, me)).content)
@@ -492,7 +492,7 @@ test("swarm_ask gets a peer's answer even with one concurrency slot (slot hand-o
     options: { concurrency: 1 },
     behaviour: (_sid, text, session) => {
       const name = who(session)
-      if (name === "mason" && text.includes("MESSAGE FROM LEAD: wire it")) {
+      if (name === "mason" && text.includes("YOUR BRIEF FROM THE LEAD: wire it")) {
         return {
           during: async (me) => {
             answer = (await call(env.tools, "swarm_ask", { to: "atlas", question: "which port does the server use?", timeout: 5 }, me)).content
@@ -938,4 +938,152 @@ test("TUI layout: the strip fits phone widths and says who needs permission", as
       ["warning", "⬢ swarm wave finished"],
     ],
   )
+})
+
+test("briefs are public in full, with ownership and the acceptance check", async () => {
+  const dir = await tempDir()
+  const long = "x".repeat(400)
+  const { tools, log, cleanup } = await boot(dir)
+  await call(
+    tools,
+    "swarm_run",
+    {
+      goal: "g",
+      tasks: [
+        { name: "parser", role: "code", prompt: `own the parser ${long}`, owns: ["src/parser.ts"], check: "npm test passes" },
+        { name: "lexer", role: "code", prompt: "own the lexer", owns: "src/lexer/" },
+      ],
+    },
+    LEAD,
+  )
+  const rows = (await readFile(join(dir, ".swarm", "lead_1", "board.jsonl"), "utf8")).trim().split("\n").map((l) => JSON.parse(l))
+  const brief = rows.find((r) => r.kind === "task" && r.to === "parser")
+  assert.ok(brief.text.includes(long), "the whole brief is on the board")
+  assert.match(brief.text, /OWNS: src\/parser.ts/)
+  assert.match(brief.text, /CHECK: npm test passes/)
+  const prompt = promptsFor(log, "parser")[0].text
+  assert.match(prompt, /YOU OWN: src\/parser.ts/)
+  assert.match(prompt, /DONE WHEN: npm test passes/)
+  assert.match(prompt, /OWNERSHIP[\s\S]*@lexer: src\/lexer\//)
+  await cleanup()
+})
+
+test("ownership guard refuses a member's edit of a file another member owns", async () => {
+  const dir = await tempDir()
+  const env = await boot(dir)
+  const { tools, agents, beforeTool, cleanup } = env
+  await call(
+    tools,
+    "swarm_run",
+    {
+      goal: "g",
+      tasks: [
+        { name: "parser", role: "code", prompt: "p", owns: ["src/parser.ts"] },
+        { name: "api", role: "code", prompt: "a", owns: ["src/api/**"] },
+      ],
+    },
+    LEAD,
+  )
+  const agentOf = (name) => [...agents.keys()].find((id) => id.startsWith(`swarm-${name}-`))
+  await beforeTool({ tool: "edit", agent: agentOf("parser"), sessionID: "x", input: { filePath: join(dir, "src/parser.ts") } })
+  await beforeTool({ tool: "write", agent: agentOf("parser"), sessionID: "x", input: { filePath: "README.md" } })
+  await assert.rejects(
+    beforeTool({ tool: "edit", agent: agentOf("parser"), sessionID: "x", input: { filePath: join(dir, "src/api/routes/users.ts") } }),
+    /owned by @api/,
+  )
+  await assert.rejects(
+    beforeTool({ tool: "apply_patch", agent: agentOf("api"), sessionID: "x", input: { patchText: "*** Begin Patch\n*** Update File: src/parser.ts\n@@\n-a\n+b\n*** End Patch" } }),
+    /owned by @parser/,
+  )
+  // The lead and non-members are never touched by the guard.
+  await beforeTool({ tool: "edit", agent: "build", sessionID: "x", input: { filePath: "src/parser.ts" } })
+  await cleanup()
+})
+
+test("ownership option off registers no guard", async () => {
+  const dir = await tempDir()
+  const env = await boot(dir, { options: { ownership: "off" } })
+  await call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "a", role: "code", prompt: "p", owns: ["x.ts"] }, { name: "b", role: "code", prompt: "q" }] }, LEAD)
+  const agentOf = (name) => [...env.agents.keys()].find((id) => id.startsWith(`swarm-${name}-`))
+  await env.beforeTool({ tool: "edit", agent: agentOf("b"), sessionID: "x", input: { filePath: "x.ts" } })
+  await env.cleanup()
+})
+
+test("shards create a numbered group and @group reaches every copy", async () => {
+  const dir = await tempDir()
+  const env = await boot(dir, {
+    behaviour: (sid, text, session) => {
+      if (who(session) === "lead2" && text.includes("YOUR BRIEF FROM THE LEAD: ping")) {
+        return { during: async (me) => void (await call(env.tools, "swarm_post", { text: "@fix rule: no new deps" }, me)) }
+      }
+      return {}
+    },
+  })
+  const out = await call(
+    env.tools,
+    "swarm_run",
+    { goal: "g", tasks: [{ name: "fix", role: "code", prompt: "fix the failing tests in your package", shards: ["pkg/a", "pkg/b", "pkg/c"] }] },
+    LEAD,
+  )
+  assert.match(out.content, /3 member\(s\)/)
+  const roster = JSON.parse(await readFile(join(dir, ".swarm", "lead_1", "members.json"), "utf8"))
+  assert.deepEqual(Object.keys(roster.members).sort(), ["fix-1", "fix-2", "fix-3"])
+  assert.deepEqual(roster.members["fix-2"].owns, ["pkg/b"])
+  assert.match(promptsFor(env.log, "fix-3")[0].text, /YOUR SLICE \(3 of 3\): pkg\/c/)
+  await call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "lead2", role: "research", prompt: "ping" }] }, LEAD)
+  const rows = (await readFile(join(dir, ".swarm", "lead_1", "board.jsonl"), "utf8")).trim().split("\n").map((l) => JSON.parse(l))
+  const post = rows.find((r) => r.kind === "post" && r.agent === "lead2")
+  assert.deepEqual([...post.mentions].sort(), ["fix-1", "fix-2", "fix-3"])
+  await env.cleanup()
+})
+
+test("#refs in a brief attach those posts; swarm_board seqs fetches them in full", async () => {
+  const dir = await tempDir()
+  const { tools, log, cleanup } = await boot(dir, {
+    behaviour: (sid, text, session) => (who(session) === "scout" ? { reply: `the API lives in src/api.ts:40 ${"y".repeat(800)}\nRESULT: DONE — found it` } : {}),
+  })
+  await call(tools, "swarm_run", { goal: "g", tasks: [{ name: "scout", role: "research", prompt: "find the api" }] }, LEAD)
+  const rows = (await readFile(join(dir, ".swarm", "lead_1", "board.jsonl"), "utf8")).trim().split("\n").map((l) => JSON.parse(l))
+  const report = rows.find((r) => r.agent === "scout" && r.kind === "report")
+  await call(tools, "swarm_run", { goal: "g", tasks: [{ name: "mason", role: "code", prompt: `use the API found in #${report.seq}` }] }, LEAD)
+  const prompt = promptsFor(log, "mason")[0].text
+  assert.match(prompt, /REFERENCED POSTS:[\s\S]*found it/)
+  const fetched = await call(tools, "swarm_board", { seqs: [report.seq] }, LEAD)
+  assert.match(fetched.content, new RegExp(`#${report.seq} scout`))
+  assert.doesNotMatch(fetched.content, /chars: swarm_board/, "fetched posts are not cut")
+  await cleanup()
+})
+
+test("wave summary flags UNVERIFIED code and UNROUTED posts", async () => {
+  const dir = await tempDir()
+  const env = await boot(dir, {
+    behaviour: (sid, text, session) =>
+      who(session) === "mason" ? { during: async (me) => void (await call(env.tools, "swarm_post", { text: "FYI the config loader is slow" }, me)) } : {},
+  })
+  const out = await call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "mason", role: "code", prompt: "build" }] }, LEAD)
+  assert.match(out.content, /UNVERIFIED — mason changed code/)
+  assert.match(out.content, /add a verify member/)
+  assert.match(out.content, /UNROUTED — 1 post\(s\) addressed nobody: #\d+ mason/)
+  assert.match(out.content, /NEXT: have a verifier check/)
+
+  const verified = await call(
+    env.tools,
+    "swarm_run",
+    { goal: "g", tasks: [{ name: "mason", role: "code", prompt: "again" }, { name: "vera", role: "verify", prompt: "verify mason" }] },
+    LEAD,
+  )
+  assert.doesNotMatch(verified.content, /UNVERIFIED/)
+  await env.cleanup()
+})
+
+test("verify role: never edits, may run checks, and is told to hand back defects", async () => {
+  const dir = await tempDir()
+  const env = await boot(dir, { options: { memberPermission: "sandbox" } })
+  await call(env.tools, "swarm_run", { goal: "g", tasks: [{ name: "vera", role: "verify", prompt: "check" }, { name: "mason", role: "code", prompt: "build" }] }, LEAD)
+  const agent = [...env.agents.values()].find((a) => String(a.name).endsWith("vera"))
+  assert.match(agent.system, /You never edit project files/)
+  assert.ok(agent.permissions.some((r) => r.action === "shell" && r.resource === "*" && r.effect === "allow"))
+  assert.ok(!agent.permissions.some((r) => r.action === "edit" && r.effect === "allow"))
+  assert.match(promptsFor(env.log, "mason")[0].text, /@vera \[ready\]/)
+  await env.cleanup()
 })
